@@ -3626,6 +3626,7 @@ def _ensure_live_viewer() -> bool:
             base_url,
         )
         return False
+    host, port = endpoint
 
     viewer_dir = _find_viewer_dir(str(live.get("viewer_dir") or ""))
     if viewer_dir is None:
