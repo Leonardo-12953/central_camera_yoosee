@@ -7,6 +7,15 @@ rem "politica de Controle de Aplicativo", desbloqueie o .zip antes de
 rem extrair (botao direito > Propriedades > Desbloquear) ou rode
 rem Unblock-File. Detalhes no README.md.
 
+rem FFmpeg opcional: se existir bin\ffmpeg.exe, ele entra no pacote e o
+rem usuario final nao precisa instalar nada.
+if exist bin\ffmpeg.exe (
+    echo FFmpeg local encontrado em bin\ffmpeg.exe - sera incluido no pacote.
+) else (
+    echo AVISO: bin\ffmpeg.exe nao encontrado. O video ao vivo dependera do
+    echo        FFmpeg instalado no PATH do computador de destino.
+)
+
 if not exist .build-venv (
     python -m venv .build-venv
     if errorlevel 1 goto :error
@@ -35,6 +44,8 @@ copy /y LEIA-ME.txt dist\CentralCameras-windows\ >nul
 copy /y COMO_USAR.md dist\CentralCameras-windows\ >nul
 copy /y .env.example dist\CentralCameras-windows\ >nul
 copy /y config.example.json dist\CentralCameras-windows\ >nul
+xcopy /e /i /y "scripts\windows" "dist\CentralCameras-windows\scripts\windows" >nul
+if errorlevel 1 goto :error
 
 powershell -NoProfile -ExecutionPolicy Bypass -Command "Compress-Archive -Path 'dist\CentralCameras-windows' -DestinationPath 'dist\CentralCameras-windows.zip' -Force"
 if errorlevel 1 goto :error

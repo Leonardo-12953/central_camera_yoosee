@@ -359,6 +359,11 @@
       setSetting("username", camera.username || "");
       setSetting("secret", camera.secret || "");
       setSetting("password", camera.password || "");
+      if (passwordField) {
+        passwordField.placeholder = camera.has_password
+          ? "Senha salva — deixe em branco para manter"
+          : "Digite a senha da câmera";
+      }
       setSetting("path", camera.path || "");
       setSetting("transport", camera.transport || "udp");
       setSetting("enabled", camera.enabled === false ? "false" : "true");

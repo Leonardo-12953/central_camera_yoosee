@@ -104,14 +104,19 @@ class _FrameReader:
                          cam_id, width, height, fps)
 
     def start(self) -> None:
-        self.proc = subprocess.Popen(
-            self.cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-            close_fds=True,
-        )
+        popen_kwargs = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.DEVNULL,
+            "close_fds": os.name != "nt",
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            )
+        else:
+            popen_kwargs["start_new_session"] = True
+        self.proc = subprocess.Popen(self.cmd, **popen_kwargs)
 
     def poll(self) -> int | None:
         return self.proc.poll() if self.proc else None
@@ -149,18 +154,24 @@ class _FrameReader:
                     os.killpg(os.getpgid(proc.pid), 15)
                 else:
                     proc.terminate()
-            except (ProcessLookupError, OSError):
-                pass
+            except (ProcessLookupError, OSError, AttributeError):
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                if os.name == "posix":
-                    try:
+                try:
+                    if os.name == "posix":
                         os.killpg(os.getpgid(proc.pid), 9)
-                    except (ProcessLookupError, OSError):
+                    else:
+                        proc.kill()
+                except (ProcessLookupError, OSError, AttributeError):
+                    try:
+                        proc.kill()
+                    except OSError:
                         pass
-                else:
-                    proc.kill()
         try:
             if proc.stdout is not None:
                 proc.stdout.close()
@@ -225,6 +236,7 @@ class DetectionManager:
         self._crop_lock = threading.RLock()
         self._face_cropper: FaceCropper | None = None
         self._face_cropper_error = ""
+        self._prune_thread: threading.Thread | None = None
         # Um event por câmera permite remover apenas uma sem parar as demais.
         self._camera_stop: dict[str, threading.Event] = {
             spec.id: threading.Event() for spec in cameras
@@ -353,6 +365,7 @@ class DetectionManager:
         return True
 
     def start(self) -> None:
+        self._start_pruner()
         if not self.config.enabled:
             self.logger.info("[visão] detecção desativada na configuração")
             return
@@ -431,7 +444,115 @@ class DetectionManager:
             reader.stop()
         for thread in self._threads.values():
             thread.join(timeout=6)
+        if self._prune_thread is not None and self._prune_thread.is_alive():
+            self._prune_thread.join(timeout=6)
         self.logger.info("[visão] workers encerrados")
+
+    # ------------------------------------------------------------ retenção
+    def _start_pruner(self) -> None:
+        if int(self.config.event_retention_days) <= 0:
+            self.logger.info("[visão] retenção de eventos desativada (0 dias)")
+            return
+        if self._prune_thread is not None and self._prune_thread.is_alive():
+            return
+        self._prune_thread = threading.Thread(
+            target=self._prune_loop,
+            name="vision-prune",
+            daemon=True,
+        )
+        self._prune_thread.start()
+
+    def _prune_loop(self) -> None:
+        # Limpa ao iniciar e depois a cada 6 horas.
+        while not self.stop_event.is_set():
+            try:
+                self.prune_events()
+            except Exception:  # noqa: BLE001 - manutenção não pode derrubar o viewer
+                self.logger.exception("[visão] falha ao limpar eventos antigos")
+            if self.stop_event.wait(6 * 3600):
+                break
+
+    @staticmethod
+    def _event_timestamp(value: str) -> float | None:
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+
+    def prune_events(self) -> int:
+        """Remove eventos/snapshots mais antigos que a retenção configurada."""
+        days = int(self.config.event_retention_days)
+        if days <= 0 or not self.events_dir.is_dir():
+            return 0
+
+        cutoff = time.time() - days * 86400
+        removed = 0
+        for cam_dir in list(self.events_dir.iterdir()):
+            if not cam_dir.is_dir():
+                continue
+
+            journal = cam_dir / "events.jsonl"
+            if journal.is_file():
+                kept: list[str] = []
+                try:
+                    original = journal.read_text(
+                        encoding="utf-8", errors="replace"
+                    ).splitlines()
+                    for raw_line in original:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        try:
+                            record = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        stamp = self._event_timestamp(record.get("timestamp", ""))
+                        if stamp is not None and stamp < cutoff:
+                            removed += 1
+                            continue
+                        kept.append(line)
+                    if len(kept) != len(original):
+                        temp = journal.with_name("events.jsonl.tmp")
+                        temp.write_text(
+                            "\n".join(kept) + ("\n" if kept else ""),
+                            encoding="utf-8",
+                        )
+                        os.replace(temp, journal)
+                except OSError as exc:
+                    self.logger.warning(
+                        "[visão] falha ao limpar %s: %s", journal, exc
+                    )
+
+            for image in cam_dir.glob("*.jpg"):
+                try:
+                    if image.stat().st_mtime < cutoff:
+                        image.unlink()
+                        removed += 1
+                except OSError:
+                    continue
+
+            # Não remove a pasta de eventos.jsonl vazia aqui: o worker pode
+            # estar escrevendo nela.
+            with self._events_lock:
+                queue = self._memory_events.get(cam_dir.name)
+                if queue is not None:
+                    fresh = [
+                        event for event in queue
+                        if (self._event_timestamp(event.get("timestamp", "")) or 0) >= cutoff
+                    ]
+                    queue.clear()
+                    queue.extend(fresh)
+
+        if removed:
+            self.logger.info(
+                "[visão] limpeza de eventos: %d item(ns) com mais de %d dias removido(s)",
+                removed,
+                days,
+            )
+        return removed
 
     def status(self) -> dict:
         with self._state_lock:

@@ -47,6 +47,8 @@ class DetectionConfig:
     max_age: int = 30
     min_track_len: int = 1
     event_cooldown_seconds: int = 60
+    # Dias de retenção dos eventos/snapshots; 0 desativa a limpeza.
+    event_retention_days: int = 7
     snapshot: bool = True
     prefer_cuda: bool = False
     # Recortes laterais: rosto (YuNet) e placa (heurística dentro do veículo).
@@ -189,6 +191,9 @@ def _detection_config(raw) -> DetectionConfig:
         event_cooldown_seconds=_positive_int(
             value.get("event_cooldown_seconds"), 60, "detection.event_cooldown_seconds"
         ),
+        event_retention_days=_positive_int(
+            value.get("event_retention_days"), 7, "detection.event_retention_days"
+        ),
         snapshot=_as_bool(value.get("snapshot"), True, "detection.snapshot"),
         prefer_cuda=_as_bool(value.get("prefer_cuda"), False, "detection.prefer_cuda"),
         face_model=str(value.get("face_model") or DetectionConfig.face_model),
@@ -247,9 +252,11 @@ def load_config(path: Path) -> tuple[ServerConfig, HlsConfig, DetectionConfig, l
         replay_minutes=replay_minutes,
     )
 
-    cameras_raw = raw.get("cameras")
-    if not isinstance(cameras_raw, list) or not cameras_raw:
-        raise ConfigError("config.json precisa ter ao menos uma câmera em 'cameras'")
+    cameras_raw = raw.get("cameras", [])
+    if cameras_raw is None:
+        cameras_raw = []
+    if not isinstance(cameras_raw, list):
+        raise ConfigError("config.json: 'cameras' deve ser uma lista")
 
     cameras: list[CameraSpec] = []
     seen: set[str] = set()
@@ -593,7 +600,14 @@ class CameraManager:
         streams_root = base_dir / "streams"
         streams_root.mkdir(parents=True, exist_ok=True)
         for spec in cameras:
-            self.runtimes[spec.id] = self._build_runtime(spec, secrets)
+            try:
+                self.runtimes[spec.id] = self._build_runtime(spec, secrets)
+            except ConfigError as exc:
+                # Uma câmera sem senha não pode impedir o viewer de abrir:
+                # as demais continuam funcionando e o usuário corrige depois.
+                self.logger.warning(
+                    "câmera %s (%s) ignorada: %s", spec.id, spec.name, exc
+                )
 
     def _build_runtime(self, spec: CameraSpec, secrets: dict[str, str]) -> CameraRuntime:
         if spec.secret not in secrets or not secrets[spec.secret]:

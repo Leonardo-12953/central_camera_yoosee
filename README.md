@@ -29,6 +29,8 @@ você.
 - Apaga automaticamente as gravações mais antigas que o prazo configurado.
 - Exige login e pode ser acessado pelo celular ou por outro computador da mesma
   rede.
+- Separa **administrador** e **convidados**: o administrador configura o sistema,
+  cria contas e troca senhas; os convidados apenas veem e baixam gravações.
 - Na aba **Ao vivo**, identifica pessoas, desenha as caixas sobre o vídeo, salva
   eventos com snapshot e mostra recortes de rostos/placas nas laterais.
 
@@ -54,8 +56,9 @@ chmod +x CentralCameras
 ./CentralCameras
 ```
 
-O navegador abre sozinho. No primeiro acesso, crie o usuário e a senha e informe
-a pasta onde o Yoosee salva as gravações. Pronto.
+O navegador abre sozinho. No primeiro acesso, crie o usuário e a senha do
+administrador, informe a pasta onde o Yoosee salva as gravações e, se quiser,
+cadastre os convidados em **Usuários**. Pronto.
 
 Passo a passo completo, com senha, arquivos e problemas comuns:
 [COMO_USAR.md](COMO_USAR.md).
@@ -73,28 +76,32 @@ agora faz parte desta mesma pasta em `live_viewer/`. Basta iniciar o Central:
 ele sobe o viewer automaticamente em `http://127.0.0.1:8088` e o encerra junto
 com o Central.
 
-- A pasta `live_viewer/` está dentro do Central, então o sistema inteiro é
-  apenas **uma pasta**. O projeto antigo `yoosee_viewer/` pode ficar onde está
-  como referência/backup; o Central não o usa mais.
+- O código do viewer (`app.py`, templates, estáticos) fica em `live_viewer/`.
+  Os **dados de execução** (config, senhas, streams, logs, eventos) ficam em uma
+  pasta separada e gravável: `live_viewer_data/` ao lado do executável ou o
+  caminho definido em `LYSEC_VIEWER_DATA`. Assim o pacote pode ficar somente
+  leitura sem quebrar o viewer.
 - Pela interface do viewer dá para **adicionar câmeras**, **alterar o nome**,
   **editar todas as configurações de acesso** pela engrenagem no cartão e
-  **remover câmeras**, sem editar arquivos. A edição mostra inclusive a senha e o
-  `source_url`, salva a alteração e reinicia o stream daquela câmera. A remoção
-  encerra o stream e a IA, apaga a senha salva, os eventos e os snapshots dela;
-  as demais câmeras continuam funcionando.
-- Também há uma **câmera pública de teste** (`pub-copacabana`, Copacabana/RJ,
-  <https://worldwatcher.live/cam/AYcY3pIV>) cadastrada com `source_url` no
-  `live_viewer/config.json`. Ela usa `yt-dlp` para ler a transmissão do YouTube
-  e serve para testar o player e a detecção sem depender das câmeras locais.
-  Para adicionar outra, use **Adicionar câmera → Câmera pública**: só precisa do
-  nome e do link `https://www.youtube.com/watch?v=...` de uma transmissão ao vivo
-  (ou de uma URL `.m3u8`). O viewer preenche o resto automaticamente.
+  **remover câmeras**, sem editar arquivos. Por segurança, a **senha não é
+  devolvida ao navegador**: o campo aparece vazio e, se ficar em branco ao
+  salvar, a senha atual é mantida. A remoção encerra o stream e a IA, apaga a
+  senha salva, os eventos e os snapshots dela; as demais câmeras continuam
+  funcionando.
+- Para adicionar uma câmera pública, use **Adicionar câmera → Câmera pública**:
+  só precisa do nome e do link `https://www.youtube.com/watch?v=...` de uma
+  transmissão ao vivo (ou de uma URL `.m3u8`). O viewer preenche o resto
+  automaticamente; o `yt-dlp` é usado apenas nesse caso.
+- O viewer pode começar sem nenhuma câmera: a tela mostra um aviso e o botão
+  **Adicionar câmera**. Câmeras cuja senha ainda não foi cadastrada são
+  ignoradas com uma mensagem no log, sem impedir o viewer de abrir.
 - Se o viewer já estiver em execução, o Central apenas se conecta a ele e não
   interfere no processo existente.
 - Para usar um viewer em outra máquina, desmarque o início automático e ajuste
   a URL do serviço nas configurações.
 - O log do processo iniciado pelo Central fica em
-  `live_viewer/logs/central_sidecar.log`.
+  `live_viewer_data/logs/central_sidecar.log` (ou em `live_viewer/logs/` quando
+  rodando a partir do código).
 
 ### Visão computacional no Ao vivo
 
@@ -111,7 +118,8 @@ desenhadas em um `<canvas>` sobre o player, sem recodificar o vídeo.
 - A configuração fica em `detection` dentro de `live_viewer/config.json`:
   `enabled`, `model`, `model_url`, `input_size`, `confidence` (padrão `0.25`),
   `iou`, `fps` (amostragem, padrão `2`), `max_width`, `classes` (deixe `person`),
-  `max_age`, `min_track_len`, `event_cooldown_seconds`, `snapshot`, `prefer_cuda`,
+  `max_age`, `min_track_len`, `event_cooldown_seconds`, `event_retention_days`
+  (padrão `7`; use `0` para nunca apagar), `snapshot`, `prefer_cuda`,
   `face_model`, `face_model_url`, `face_confidence`, `crop_queue_size` e
   `crop_attempts`.
 - Para desativar em uma câmera específica, adicione `"detection_enabled": false`
@@ -136,18 +144,26 @@ desenhadas em um `<canvas>` sobre o player, sem recodificar o vídeo.
   OC-SORT adaptado é **MIT** (créditos em `live_viewer/vision/tracker/__init__.py`).
 
 **Para distribuir:** envie a pasta `central_cameras/` inteira, mas **remova
-`live_viewer/secrets.json` antes** — as senhas ficam lá em texto puro (permissão
-`600`) e não devem acompanhar o pacote. No computador de destino, crie
-`live_viewer/secrets.json` com as chaves usadas em `live_viewer/config.json`.
-Os segmentos HLS em `live_viewer/streams/`, os logs, `live_viewer/models/` e
-`live_viewer/events/` são gerados em execução e não precisam ser enviados.
-Para a IA funcionar no pacote executável, o Python usado pelo viewer também
-precisa ter `numpy` e `opencv-python-headless` instalados (ou defina
-`LIVE_VIEWER_PYTHON` apontando para esse interpretador).
+`live_viewer/secrets.json` e `live_viewer/config.json` antes** — as senhas ficam
+lá em texto puro (permissão `600`) e não devem acompanhar o pacote. O exemplo
+`live_viewer/config.example.json` pode ser distribuído. No computador de
+destino, crie `secrets.json` com as chaves usadas em `config.json`. Segmentos
+HLS, logs, `models/` e `events/` são gerados em execução e não precisam ser
+enviados.
 
-> No modo executável empacotado, o início automático ainda depende de um Python
-> disponível no sistema. A integração completa no executável está prevista como
-> etapa seguinte.
+No executável empacotado, o próprio `CentralCameras.exe` roda o viewer com
+`--live-viewer`: **não é preciso ter Python instalado** no computador de
+destino. Se `numpy`/`opencv-python-headless` não estiverem disponíveis no
+executável, o vídeo ao vivo continua funcionando e apenas a IA fica
+indisponível, com aviso no log.
+
+### FFmpeg
+
+O viewer precisa do **FFmpeg** com `libx264` e AAC. O programa procura, nesta
+ordem: `LYSEC_FFMPEG`, uma cópia em `bin/ffmpeg.exe` (ou `vendor/ffmpeg/`),
+`ffmpeg` no `PATH`. Para distribuir sem instalar nada, coloque `ffmpeg.exe` em
+`bin/` antes de rodar `build_windows.bat`; o executável copia o binário para o
+pacote. Sem FFmpeg, o log explica exatamente o que falta.
 
 ## Rodar a partir do código
 

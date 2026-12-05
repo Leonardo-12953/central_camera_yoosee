@@ -17,6 +17,7 @@ import shutil
 import signal
 import socket
 import stat
+import string
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,7 @@ import time
 import webbrowser
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from functools import wraps
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -37,6 +39,7 @@ from flask import (
     Response,
     abort,
     flash,
+    jsonify,
     redirect,
     render_template,
     request,
@@ -50,6 +53,8 @@ try:
     import fcntl as _fcntl
 except ImportError:  # Windows
     _fcntl = None
+
+APP_VERSION = "1.5.0"
 
 FROZEN = bool(getattr(sys, "frozen", False))
 APP_DIR = (
@@ -362,7 +367,13 @@ if _trusted_hosts:
 # --- Conta de acesso -------------------------------------------------------
 #
 # O login é obrigatório. Na primeira execução, o próprio navegador mostra a
-# tela de criação da conta. A conta fica em auth.json (somente hash da senha).
+# tela de criação da conta. As contas ficam em auth.json (somente hash da
+# senha), com dois papéis:
+#
+#   admin  -> administrador: configura o sistema, gerencia usuários e senhas;
+#   viewer -> convidado: somente visualiza e baixa gravações (e assiste ao vivo).
+#
+# O arquivo antigo de conta única continua sendo lido e vira o administrador.
 # As variáveis APP_USERNAME/APP_PASSWORD do .env continuam aceitas apenas para
 # quem já usava a versão antiga; elas servem de fallback até uma nova senha ser
 # definida pela interface.
@@ -371,6 +382,13 @@ AUTH_LOCK = threading.RLock()
 AUTH_MIN_PASSWORD_LENGTH = 8
 AUTH_MAX_USERNAME_LENGTH = 64
 AUTH_MAX_PASSWORD_LENGTH = 200
+AUTH_ROLE_ADMIN = "admin"
+AUTH_ROLE_VIEWER = "viewer"
+AUTH_ROLES = {AUTH_ROLE_ADMIN, AUTH_ROLE_VIEWER}
+AUTH_ROLE_LABELS = {
+    AUTH_ROLE_ADMIN: "Administrador",
+    AUTH_ROLE_VIEWER: "Convidado",
+}
 
 LEGACY_AUTH_USERNAME = os.environ.get("APP_USERNAME", "").strip()
 LEGACY_AUTH_PASSWORD = os.environ.get("APP_PASSWORD", "")
@@ -394,8 +412,41 @@ if bool(LEGACY_AUTH_USERNAME) != bool(
     )
 
 
-def _read_auth_file() -> dict[str, str] | None:
-    """Lê a conta salva em auth.json, ignorando arquivos inválidos."""
+def _normalize_user_record(
+    raw: Any, *, default_role: str
+) -> dict[str, str] | None:
+    if not isinstance(raw, dict):
+        return None
+
+    username = raw.get("username")
+    password_hash = raw.get("password_hash")
+
+    if (
+        not isinstance(username, str)
+        or not username.strip()
+        or not isinstance(password_hash, str)
+        or not password_hash.strip()
+    ):
+        return None
+
+    role = raw.get("role")
+    if role not in AUTH_ROLES:
+        role = default_role
+
+    return {
+        "username": username.strip()[:AUTH_MAX_USERNAME_LENGTH],
+        "password_hash": password_hash.strip(),
+        "role": role,
+    }
+
+
+def _read_auth_file() -> list[dict[str, str]] | None:
+    """Lê as contas salvas em auth.json, ignorando arquivos inválidos.
+
+    O formato novo guarda uma lista de usuários com papel. O formato antigo
+    (uma conta única no topo do arquivo) é convertido automaticamente em um
+    administrador, sem perder a senha já cadastrada.
+    """
 
     try:
         if not AUTH_FILE.is_file():
@@ -409,52 +460,96 @@ def _read_auth_file() -> dict[str, str] | None:
         logger.error("%s não contém um objeto JSON válido.", AUTH_FILE)
         return None
 
-    username = data.get("username")
-    password_hash = data.get("password_hash")
+    raw_users = data.get("users")
+    if isinstance(raw_users, list):
+        users: list[dict[str, str]] = []
+        seen: set[str] = set()
 
-    if (
-        not isinstance(username, str)
-        or not username.strip()
-        or not isinstance(password_hash, str)
-        or not password_hash.strip()
-    ):
+        for raw_user in raw_users:
+            record = _normalize_user_record(
+                raw_user, default_role=AUTH_ROLE_VIEWER
+            )
+            if record is None:
+                continue
+
+            key = record["username"].casefold()
+            if key in seen:
+                continue
+
+            seen.add(key)
+            users.append(record)
+
+        if not users:
+            logger.error("%s não contém usuários válidos.", AUTH_FILE)
+            return None
+
+        # Nunca deixa o sistema sem administrador.
+        if not any(user["role"] == AUTH_ROLE_ADMIN for user in users):
+            users[0]["role"] = AUTH_ROLE_ADMIN
+
+        return users
+
+    record = _normalize_user_record(data, default_role=AUTH_ROLE_ADMIN)
+    if record is None:
         logger.error("%s não contém usuário e senha válidos.", AUTH_FILE)
         return None
 
-    return {
-        "username": username.strip()[:AUTH_MAX_USERNAME_LENGTH],
-        "password_hash": password_hash.strip(),
-    }
+    record["role"] = AUTH_ROLE_ADMIN
+    return [record]
 
 
-_auth_record: dict[str, str] | None = _read_auth_file()
+_auth_users: list[dict[str, str]] | None = _read_auth_file()
 
 
-def _legacy_auth_record() -> dict[str, str] | None:
+def _legacy_auth_user() -> dict[str, str] | None:
     if not LEGACY_AUTH_ENABLED:
         return None
     return {
         "username": LEGACY_AUTH_USERNAME,
         "password_hash": LEGACY_AUTH_PASSWORD_HASH,
         "password": LEGACY_AUTH_PASSWORD,
+        "role": AUTH_ROLE_ADMIN,
     }
 
 
-def _current_auth() -> dict[str, str] | None:
+def _all_auth_users() -> list[dict[str, str]]:
     with AUTH_LOCK:
-        if _auth_record is not None:
-            return dict(_auth_record)
-    return _legacy_auth_record()
+        if _auth_users is not None:
+            return [dict(user) for user in _auth_users]
+
+    legacy = _legacy_auth_user()
+    return [legacy] if legacy else []
 
 
 def auth_is_configured() -> bool:
-    return _current_auth() is not None
+    return bool(_all_auth_users())
+
+
+def _primary_admin() -> dict[str, str] | None:
+    users = _all_auth_users()
+    for user in users:
+        if user.get("role") == AUTH_ROLE_ADMIN:
+            return user
+    return users[0] if users else None
+
+
+def _find_auth_user(username: str) -> dict[str, str] | None:
+    key = username.strip().casefold()
+    if not key:
+        return None
+
+    match = None
+    for user in _all_auth_users():
+        if _secure_compare(key, user["username"].casefold()):
+            match = user
+    return match
 
 
 def _auth_version(record: dict[str, str]) -> str:
     secret = record.get("password_hash") or record.get("password") or ""
+    role = record.get("role") or AUTH_ROLE_VIEWER
     return hashlib.sha256(
-        f"{record['username']}\0{secret}".encode("utf-8")
+        f"{record['username']}\0{secret}\0{role}".encode("utf-8")
     ).hexdigest()
 
 
@@ -494,29 +589,158 @@ def _validate_new_password(password: str) -> str | None:
     return None
 
 
-def _save_auth(username: str, password: str) -> dict[str, str]:
-    """Grava a conta de forma atômica e atualiza o estado em memória."""
+def _persist_auth_users(users: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Grava todas as contas de forma atômica e atualiza o estado em memória."""
 
-    global _auth_record
+    global _auth_users
 
-    record = {
-        "username": username.strip(),
-        "password_hash": generate_password_hash(password),
-        "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    serialized: list[dict[str, str]] = []
+    seen: set[str] = set()
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    for raw in users:
+        username = str(raw.get("username") or "").strip()[:AUTH_MAX_USERNAME_LENGTH]
+        password_hash = str(raw.get("password_hash") or "").strip()
+        plain_password = str(raw.get("password") or "")
+
+        if not password_hash and plain_password:
+            password_hash = generate_password_hash(plain_password)
+
+        if not username or not password_hash:
+            continue
+
+        key = username.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+
+        role = raw.get("role")
+        if role not in AUTH_ROLES:
+            role = AUTH_ROLE_VIEWER
+
+        serialized.append(
+            {
+                "username": username,
+                "password_hash": password_hash,
+                "role": role,
+                "updated_at": now,
+            }
+        )
+
+    if not serialized:
+        raise ValueError("Nenhuma conta válida para salvar.")
+
+    if not any(user["role"] == AUTH_ROLE_ADMIN for user in serialized):
+        serialized[0]["role"] = AUTH_ROLE_ADMIN
+
+    payload = {
+        "version": 2,
+        "users": serialized,
+        "updated_at": now,
     }
 
-    _write_text_atomic(
-        AUTH_FILE,
-        json.dumps(record, indent=2, ensure_ascii=False) + "\n",
-        0o600,
+    with AUTH_LOCK:
+        _write_text_atomic(
+            AUTH_FILE,
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+            0o600,
+        )
+        _auth_users = [
+            {
+                "username": user["username"],
+                "password_hash": user["password_hash"],
+                "role": user["role"],
+            }
+            for user in serialized
+        ]
+        return [dict(user) for user in _auth_users]
+
+
+def _create_initial_admin(username: str, password: str) -> dict[str, str]:
+    _persist_auth_users(
+        [
+            {
+                "username": username.strip(),
+                "password_hash": generate_password_hash(password),
+                "role": AUTH_ROLE_ADMIN,
+            }
+        ]
     )
+    record = _find_auth_user(username)
+    if record is None:  # pragma: no cover - proteção defensiva
+        raise RuntimeError("Não foi possível criar a conta de administrador.")
+    return record
+
+
+def _create_auth_user(
+    username: str, password: str, *, role: str = AUTH_ROLE_VIEWER
+) -> dict[str, str] | None:
+    if role not in AUTH_ROLES:
+        role = AUTH_ROLE_VIEWER
 
     with AUTH_LOCK:
-        _auth_record = {
-            "username": record["username"],
-            "password_hash": record["password_hash"],
-        }
-        return dict(_auth_record)
+        users = _all_auth_users()
+        key = username.strip().casefold()
+        if any(user["username"].casefold() == key for user in users):
+            return None
+
+        users.append(
+            {
+                "username": username.strip(),
+                "password_hash": generate_password_hash(password),
+                "role": role,
+            }
+        )
+        _persist_auth_users(users)
+
+    return _find_auth_user(username)
+
+
+def _update_auth_user_password(
+    username: str, password: str
+) -> dict[str, str] | None:
+    with AUTH_LOCK:
+        users = _all_auth_users()
+        key = username.strip().casefold()
+        found = False
+
+        for user in users:
+            if user["username"].casefold() == key:
+                user["password_hash"] = generate_password_hash(password)
+                user.pop("password", None)
+                found = True
+                break
+
+        if not found:
+            return None
+
+        _persist_auth_users(users)
+
+    return _find_auth_user(username)
+
+
+def _delete_auth_user(username: str) -> tuple[bool, str | None]:
+    with AUTH_LOCK:
+        users = _all_auth_users()
+        key = username.strip().casefold()
+        target = next(
+            (user for user in users if user["username"].casefold() == key),
+            None,
+        )
+        if target is None:
+            return False, "Usuário não encontrado."
+
+        remaining = [
+            user for user in users if user["username"].casefold() != key
+        ]
+        if not any(
+            user.get("role") == AUTH_ROLE_ADMIN for user in remaining
+        ):
+            return False, "Não é possível remover o único administrador."
+
+        _persist_auth_users(remaining)
+
+    return True, None
 
 
 def _start_session(record: dict[str, str]) -> None:
@@ -585,10 +809,18 @@ _login_failures_lock = threading.Lock()
 
 DEFAULT_LIVE_VIEWER_URL = "http://127.0.0.1:8088"
 
+DEFAULT_MIN_FREE_GB = 20.0
+DEFAULT_MIN_FREE_PERCENT = 10.0
+DEFAULT_STALE_AFTER_HOURS = 6.0
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "system": {
         "record_root": "",
         "retention_days": DEFAULT_RETENTION_DAYS,
+        "min_free_gb": DEFAULT_MIN_FREE_GB,
+        "min_free_percent": DEFAULT_MIN_FREE_PERCENT,
+        "space_cleanup_enabled": True,
+        "stale_after_hours": DEFAULT_STALE_AFTER_HOURS,
     },
     "cameras": {},
     "live_viewer": {
@@ -734,6 +966,34 @@ def _coerce_retention(value: Any) -> int:
     return retention
 
 
+def _coerce_bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on", "sim"}
+    return default
+
+
+def _coerce_number(
+    value: Any,
+    default: float,
+    minimum: float,
+    maximum: float,
+    label: str,
+) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        logger.warning("%s inválido (%r); usando %s.", label, value, default)
+        return default
+
+    if not math.isfinite(number) or number < minimum or number > maximum:
+        logger.warning("%s fora do intervalo (%r); usando %s.", label, value, default)
+        return default
+
+    return number
+
+
 def _normalize_config(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         logger.warning("Configuração não é um objeto JSON; usando defaults.")
@@ -782,12 +1042,42 @@ def _normalize_config(raw: Any) -> dict[str, Any]:
         logger.warning("live_viewer.base_url inválido (%r); usando padrão.", live_base)
         live_base = DEFAULT_LIVE_VIEWER_URL
 
+    min_free_gb = _coerce_number(
+        system.get("min_free_gb", DEFAULT_MIN_FREE_GB),
+        DEFAULT_MIN_FREE_GB,
+        0.0,
+        1_000_000.0,
+        "min_free_gb",
+    )
+    min_free_percent = _coerce_number(
+        system.get("min_free_percent", DEFAULT_MIN_FREE_PERCENT),
+        DEFAULT_MIN_FREE_PERCENT,
+        0.0,
+        99.0,
+        "min_free_percent",
+    )
+    stale_after_hours = _coerce_number(
+        system.get("stale_after_hours", DEFAULT_STALE_AFTER_HOURS),
+        DEFAULT_STALE_AFTER_HOURS,
+        0.0,
+        24.0 * 365.0,
+        "stale_after_hours",
+    )
+    space_cleanup_enabled = _coerce_bool(
+        system.get("space_cleanup_enabled", True),
+        True,
+    )
+
     return {
         "system": {
             "record_root": record_root.strip(),
             "retention_days": _coerce_retention(
                 system.get("retention_days", DEFAULT_RETENTION_DAYS)
             ),
+            "min_free_gb": min_free_gb,
+            "min_free_percent": min_free_percent,
+            "space_cleanup_enabled": space_cleanup_enabled,
+            "stale_after_hours": stale_after_hours,
         },
         "cameras": cameras,
         "live_viewer": {
@@ -1023,6 +1313,30 @@ def parse_retention(value: Any) -> int:
     return retention
 
 
+def parse_float_range(
+    value: Any,
+    label: str,
+    minimum: float,
+    maximum: float,
+    default: float,
+) -> float:
+    if isinstance(value, str):
+        value = value.strip().replace(",", ".")
+    if value in {None, ""}:
+        return default
+
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{label} deve ser um número.") from None
+
+    if not math.isfinite(number) or number < minimum or number > maximum:
+        raise ValueError(
+            f"{label} deve estar entre {minimum:g} e {maximum:g}."
+        )
+    return number
+
+
 def _is_bad_component(name: Any) -> bool:
     if not isinstance(name, str) or name in {"", ".", ".."}:
         return True
@@ -1066,15 +1380,33 @@ def safe_video_path(root: str, folder_name: str, filename: str) -> tuple[str, st
     if not filename.lower().endswith(".mp4"):
         raise ValueError("Extensão de vídeo não permitida.")
 
+    # As gravações podem ficar em subpastas de data/hora dentro da câmera
+    # (ex.: 2026_12_04/17/20261204_173610_00.mp4). Aceita apenas caminhos
+    # relativos que continuem dentro da pasta da câmera.
+    normalized = filename.replace("\\", "/")
+    parts = [part for part in normalized.split("/") if part not in ("", ".")]
+    if not parts or any(part == ".." for part in parts):
+        raise ValueError("Caminho de vídeo inválido.")
+    if any("\x00" in part for part in parts):
+        raise ValueError("Caminho de vídeo inválido.")
+
     folder_path = safe_child_path(root, folder_name)
     if not os.path.isdir(folder_path):
         raise FileNotFoundError("Câmera não encontrada.")
 
-    raw_file_path = os.path.join(folder_path, filename)
+    raw_file_path = os.path.join(folder_path, *parts)
     if os.path.islink(raw_file_path):
         raise ValueError("Symlinks de vídeo não são permitidos.")
 
-    file_path = safe_child_path(folder_path, filename)
+    folder_real = os.path.realpath(folder_path)
+    file_path = os.path.realpath(raw_file_path)
+    try:
+        common = os.path.commonpath([folder_real, file_path])
+    except ValueError:
+        raise ValueError("Caminho fora do diretório permitido.") from None
+    if common != folder_real:
+        raise ValueError("Caminho fora do diretório permitido.")
+
     if not os.path.isfile(file_path):
         raise FileNotFoundError("Vídeo não encontrado.")
 
@@ -1090,6 +1422,41 @@ def _entry_is_safe_dir(entry: os.DirEntry[str], root: str) -> bool:
         return entry.is_dir(follow_symlinks=True)
     except (OSError, ValueError):
         return False
+
+
+def _list_recording_files(folder_path: str) -> list[tuple[str, str]]:
+    """Lista os .mp4 da câmera, inclusive dentro de subpastas de data/hora.
+
+    Devolve pares (caminho relativo com "/", nome do arquivo). Pastas que são
+    symlinks não são percorridas para manter as gravações dentro da raiz.
+    """
+
+    recordings: list[tuple[str, str]] = []
+
+    for current_dir, dirnames, filenames in os.walk(
+        folder_path,
+        topdown=True,
+        followlinks=False,
+    ):
+        dirnames[:] = sorted(
+            name
+            for name in dirnames
+            if not os.path.islink(os.path.join(current_dir, name))
+        )
+
+        for name in filenames:
+            if not name.lower().endswith(".mp4"):
+                continue
+
+            full_path = os.path.join(current_dir, name)
+            if os.path.islink(full_path):
+                continue
+
+            relative = os.path.relpath(full_path, folder_path)
+            relative = relative.replace(os.sep, "/")
+            recordings.append((relative, name))
+
+    return recordings
 
 
 def parse_filename(filename: str) -> str:
@@ -1131,6 +1498,262 @@ def cleanup_lock() -> Iterator[bool]:
             except OSError:
                 pass
         lock_handle.close()
+
+
+_camera_scan_cache_lock = threading.Lock()
+_camera_scan_cache: dict[str, tuple[float, int, float | None]] = {}
+_CAMERA_SCAN_TTL_SECONDS = 20.0
+
+
+def _format_bytes(value: float | int) -> str:
+    """Formata bytes em uma unidade legível (ex.: 1,6 TB)."""
+
+    number = float(value)
+    for unit in ("B", "KB", "MB", "GB", "TB", "PB"):
+        if abs(number) < 1024.0 or unit == "PB":
+            if unit == "B":
+                return f"{int(number)} {unit}"
+            text = f"{number:,.1f}".replace(",", "X").replace(".", ",").replace("X", ".")
+            return f"{text} {unit}"
+        number /= 1024.0
+    return f"{number:.1f} PB"
+
+
+def _disk_usage_info(path: str | Path) -> dict[str, Any] | None:
+    """Espaço do disco onde as gravações estão, sem falhar se indisponível."""
+
+    try:
+        usage = shutil.disk_usage(str(path))
+    except (OSError, ValueError):
+        return None
+
+    free_percent = (usage.free / usage.total * 100.0) if usage.total else 0.0
+    return {
+        "total": usage.total,
+        "used": usage.used,
+        "free": usage.free,
+        "free_percent": free_percent,
+        "total_label": _format_bytes(usage.total),
+        "used_label": _format_bytes(usage.used),
+        "free_label": _format_bytes(usage.free),
+    }
+
+
+def _disk_warning(info: dict[str, Any] | None, system: dict[str, Any]) -> str | None:
+    if not info:
+        return None
+
+    minimum_gb = float(system.get("min_free_gb", 0) or 0)
+    minimum_percent = float(system.get("min_free_percent", 0) or 0)
+    free_gb = info["free"] / (1024.0 ** 3)
+
+    reasons: list[str] = []
+    if minimum_gb > 0 and free_gb < minimum_gb:
+        reasons.append(
+            f"menos de {minimum_gb:g} GB livres ({info['free_label']} disponíveis)"
+        )
+    if minimum_percent > 0 and info["free_percent"] < minimum_percent:
+        reasons.append(
+            f"menos de {minimum_percent:g}% livres ({info['free_percent']:.1f}% disponíveis)"
+        )
+
+    if not reasons:
+        return None
+
+    return (
+        "Pouco espaço em disco: " + " e ".join(reasons) + ". "
+        "As gravações mais antigas podem ser apagadas automaticamente. "
+        "Confira o disco ou reduza os dias de retenção."
+    )
+
+
+def _invalidate_camera_scan(folder_path: str | Path | None = None) -> None:
+    with _camera_scan_cache_lock:
+        if folder_path is None:
+            _camera_scan_cache.clear()
+            return
+        try:
+            key = os.path.realpath(str(folder_path))
+        except OSError:
+            key = str(folder_path)
+        _camera_scan_cache.pop(key, None)
+
+
+def _scan_camera_recordings(
+    folder_path: str | Path,
+    use_cache: bool = True,
+) -> tuple[int, float | None]:
+    """Conta gravações e descobre o mtime da mais recente (com cache curto)."""
+
+    try:
+        key = os.path.realpath(str(folder_path))
+    except OSError:
+        key = str(folder_path)
+
+    now = time.monotonic()
+    if use_cache:
+        with _camera_scan_cache_lock:
+            cached = _camera_scan_cache.get(key)
+        if cached is not None and now - cached[0] < _CAMERA_SCAN_TTL_SECONDS:
+            return cached[1], cached[2]
+
+    count = 0
+    latest: float | None = None
+    for current_dir, dirnames, filenames in os.walk(
+        str(folder_path),
+        topdown=True,
+        followlinks=False,
+    ):
+        dirnames[:] = [
+            name
+            for name in dirnames
+            if not os.path.islink(os.path.join(current_dir, name))
+        ]
+        for name in filenames:
+            if not name.lower().endswith(".mp4"):
+                continue
+            file_path = os.path.join(current_dir, name)
+            try:
+                file_stat = os.lstat(file_path)
+            except OSError:
+                continue
+            if stat.S_ISLNK(file_stat.st_mode) or not stat.S_ISREG(file_stat.st_mode):
+                continue
+            count += 1
+            if latest is None or file_stat.st_mtime > latest:
+                latest = file_stat.st_mtime
+
+    if use_cache:
+        with _camera_scan_cache_lock:
+            _camera_scan_cache[key] = (now, count, latest)
+    return count, latest
+
+
+def _iter_recording_files(root: str | Path) -> Iterator[str]:
+    for current_dir, dirnames, filenames in os.walk(
+        str(root),
+        topdown=True,
+        followlinks=False,
+    ):
+        dirnames[:] = [
+            name
+            for name in dirnames
+            if not os.path.islink(os.path.join(current_dir, name))
+        ]
+        for name in filenames:
+            if name.lower().endswith(".mp4"):
+                yield os.path.join(current_dir, name)
+
+
+def _purge_for_space(
+    root: str,
+    system: dict[str, Any],
+    active_grace: int,
+    dry_run: bool,
+) -> int:
+    """Apaga as gravações mais antigas quando o disco está abaixo do limite."""
+
+    if not system.get("space_cleanup_enabled", True):
+        return 0
+
+    info = _disk_usage_info(root)
+    if info is None:
+        return 0
+
+    minimum_gb = float(system.get("min_free_gb", 0) or 0)
+    minimum_percent = float(system.get("min_free_percent", 0) or 0)
+    if minimum_gb <= 0 and minimum_percent <= 0:
+        return 0
+
+    free_gb = info["free"] / (1024.0 ** 3)
+    if free_gb >= minimum_gb and info["free_percent"] >= minimum_percent:
+        return 0
+
+    target_free = max(minimum_gb * (1024.0 ** 3), info["total"] * minimum_percent / 100.0)
+    # Uma pequena folga evita ligar a limpeza de novo no minuto seguinte.
+    target_free *= 1.05
+
+    logger.warning(
+        "Pouco espaço em %s: %s livres (%.1f%%). Limite: %g GB / %g%%. "
+        "Buscando %s livres.",
+        root,
+        info["free_label"],
+        info["free_percent"],
+        minimum_gb,
+        minimum_percent,
+        _format_bytes(target_free),
+    )
+
+    candidates: list[tuple[float, str, int]] = []
+    for file_path in _iter_recording_files(root):
+        try:
+            file_stat = os.lstat(file_path)
+        except OSError:
+            continue
+        if stat.S_ISLNK(file_stat.st_mode) or not stat.S_ISREG(file_stat.st_mode):
+            continue
+        if time.time() - file_stat.st_mtime < active_grace:
+            continue
+        candidates.append((file_stat.st_mtime, file_path, int(file_stat.st_size)))
+
+    candidates.sort(key=lambda item: item[0])
+    current_free = float(info["free"])
+    removed = 0
+
+    for mtime, file_path, size in candidates:
+        if current_free >= target_free:
+            break
+        if dry_run:
+            logger.info(
+                "[DRY-RUN] Removeria por espaço (%s): %s",
+                datetime.fromtimestamp(mtime).strftime("%d/%m/%Y %H:%M:%S"),
+                file_path,
+            )
+            removed += 1
+            current_free += size
+            continue
+        try:
+            os.remove(file_path)
+            removed += 1
+            current_free += size
+            logger.info("Gravação removida por falta de espaço: %s", file_path)
+        except OSError as exc:
+            logger.warning("Falha ao remover %s por falta de espaço: %s", file_path, exc)
+
+    if removed:
+        with _camera_scan_cache_lock:
+            _camera_scan_cache.clear()
+    return removed
+
+
+def _remove_empty_recording_dirs(root: str) -> int:
+    """Remove subpastas de data/hora vazias, preservando as pastas das câmeras."""
+
+    root_real = os.path.realpath(root)
+    removed = 0
+    for current_dir, _dirnames, _filenames in os.walk(
+        root,
+        topdown=False,
+        followlinks=False,
+    ):
+        try:
+            current_real = os.path.realpath(current_dir)
+        except OSError:
+            continue
+        if current_real == root_real:
+            continue
+        # Não apaga a pasta de nível 1 (a pasta da câmera), só as subpastas.
+        if os.path.dirname(current_real) == root_real:
+            continue
+        try:
+            os.rmdir(current_dir)
+            removed += 1
+        except OSError:
+            pass
+    if removed:
+        with _camera_scan_cache_lock:
+            _camera_scan_cache.clear()
+    return removed
 
 
 def limpar_gravacoes_antigas(dry_run: bool = False) -> int:
@@ -1225,13 +1848,26 @@ def limpar_gravacoes_antigas(dry_run: bool = False) -> int:
                         errors += 1
                         logger.warning("Falha ao remover %s: %s", file_path, exc)
 
+            space_removed = _purge_for_space(
+                root,
+                config["system"],
+                active_grace,
+                dry_run,
+            )
+            removed += space_removed
+            if removed and not dry_run:
+                _remove_empty_recording_dirs(root)
+                _invalidate_camera_scan()
+
             logger.info(
-                "%s concluída em %s: %d %s, %d erros, %d ignorados, "
-                "%d dias de retenção.",
+                "%s concluída em %s: %d %s (%d por retenção, %d por espaço), "
+                "%d erros, %d ignorados, %d dias de retenção.",
                 "Simulação" if dry_run else "Limpeza",
                 root,
                 removed,
                 "seriam removidos" if dry_run else "removidos",
+                removed - space_removed,
+                space_removed,
                 errors,
                 skipped,
                 retention_days,
@@ -1335,14 +1971,17 @@ def _safe_next_url(value: Any) -> str | None:
     return candidate[:2048]
 
 
-def _check_credentials(username: str, password: str) -> bool:
-    record = _current_auth()
+def _check_credentials(
+    username: str, password: str
+) -> dict[str, str] | None:
+    record = _find_auth_user(username)
     if record is None:
-        return False
+        return None
 
-    user_ok = _secure_compare(username, record["username"])
-    password_ok = _auth_password_matches(record, password)
-    return user_ok and password_ok
+    if not _auth_password_matches(record, password):
+        return None
+
+    return record
 
 
 def _login_retry_after(ip: str) -> int:
@@ -1399,20 +2038,52 @@ def _clear_login_failures(ip: str) -> None:
         _login_failures.pop(ip, None)
 
 
-def _is_authenticated() -> bool:
-    record = _current_auth()
-    if record is None:
-        return False
-
+def _current_user() -> dict[str, str] | None:
     user = session.get("_auth_user")
     version = session.get("_auth_version")
 
-    return bool(
-        isinstance(user, str)
-        and isinstance(version, str)
-        and _secure_compare(user, record["username"])
-        and _secure_compare(version, _auth_version(record))
-    )
+    if not isinstance(user, str) or not isinstance(version, str):
+        return None
+
+    record = _find_auth_user(user)
+    if record is None:
+        return None
+
+    if not _secure_compare(version, _auth_version(record)):
+        return None
+
+    return record
+
+
+def _is_authenticated() -> bool:
+    return _current_user() is not None
+
+
+def _is_admin() -> bool:
+    record = _current_user()
+    return bool(record and record.get("role") == AUTH_ROLE_ADMIN)
+
+
+def admin_required(view: Callable[..., Any]) -> Callable[..., Any]:
+    """Restringe a rota ao administrador já autenticado."""
+
+    @wraps(view)
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        if not _is_authenticated():
+            return redirect(
+                url_for("login", next=request.full_path.rstrip("?"))
+            )
+        if not _is_admin():
+            abort(
+                403,
+                description=(
+                    "Apenas o administrador pode acessar esta área. "
+                    "Peça a ele para fazer alterações."
+                ),
+            )
+        return view(*args, **kwargs)
+
+    return wrapped
 
 
 def get_csrf_token() -> str:
@@ -1424,6 +2095,7 @@ def get_csrf_token() -> str:
 
 
 app.jinja_env.globals["csrf_token"] = get_csrf_token
+app.jinja_env.filters["filesize"] = _format_bytes
 
 
 def _live_viewer_settings() -> dict[str, Any]:
@@ -1439,16 +2111,26 @@ def _live_viewer_settings() -> dict[str, Any]:
 
 @app.context_processor
 def inject_auth_state() -> dict[str, Any]:
-    record = _current_auth()
+    record = _current_user()
+    primary = _primary_admin()
     live = _live_viewer_settings()
+    role = record.get("role", "") if record else ""
     return {
-        "auth_configured": record is not None,
-        "auth_username": record["username"] if record else "",
-        "auth_user": session.get("_auth_user") if record else None,
+        "auth_configured": auth_is_configured(),
+        "auth_username": (
+            record["username"]
+            if record
+            else (primary["username"] if primary else "")
+        ),
+        "auth_user": record["username"] if record else None,
+        "auth_role": role,
+        "auth_role_label": AUTH_ROLE_LABELS.get(role, ""),
+        "auth_is_admin": role == AUTH_ROLE_ADMIN,
         "auth_local_recovery": _is_local_request(),
         "network_urls": app.config.get("NETWORK_URLS", []),
         "network_enabled": app.config.get("NETWORK_ENABLED", False),
         "live_viewer_enabled": live["enabled"],
+        "app_version": APP_VERSION,
     }
 
 
@@ -1586,11 +2268,14 @@ def setup() -> str | Response:
             error_message = "As senhas não coincidem."
 
         if error_message is None:
-            record = _save_auth(username, password)
+            record = _create_initial_admin(username, password)
             _start_session(record)
-            logger.info("Conta de acesso criada para %s.", record["username"])
+            logger.info(
+                "Conta de administrador criada para %s.", record["username"]
+            )
             flash(
-                "Conta criada com sucesso. Agora configure a pasta das gravações.",
+                "Conta de administrador criada. Agora configure a pasta das "
+                "gravações.",
                 "success",
             )
             return redirect(url_for("config_page"))
@@ -1636,13 +2321,16 @@ def login() -> str | Response:
         username = (request.form.get("username") or "").strip()
         password = request.form.get("password") or ""
 
-        if _check_credentials(username, password):
-            record = _current_auth()
-            if record is not None:
-                _clear_login_failures(client_ip)
-                _start_session(record)
-                logger.info("Login bem-sucedido de %s.", client_ip)
-                return redirect(next_url or url_for("cameras"))
+        record = _check_credentials(username, password)
+        if record is not None:
+            _clear_login_failures(client_ip)
+            _start_session(record)
+            logger.info(
+                "Login bem-sucedido de %s (%s).",
+                record["username"],
+                AUTH_ROLE_LABELS.get(record.get("role"), record.get("role")),
+            )
+            return redirect(next_url or url_for("cameras"))
 
         _record_login_failure(client_ip)
         logger.warning("Tentativa de login inválida de %s.", client_ip)
@@ -1686,7 +2374,7 @@ def recover() -> str | Response:
             ),
         )
 
-    record = _current_auth()
+    record = _primary_admin()
     error_message = None
 
     if request.method == "POST":
@@ -1698,12 +2386,21 @@ def recover() -> str | Response:
             error_message = "As senhas não coincidem."
 
         if error_message is None and record is not None:
-            record = _save_auth(record["username"], password)
-            _start_session(record)
-            _clear_login_failures(request.remote_addr or "desconhecido")
-            logger.info("Senha redefinida localmente para %s.", record["username"])
-            flash("Senha alterada com sucesso.", "success")
-            return redirect(url_for("cameras"))
+            updated = _update_auth_user_password(record["username"], password)
+            if updated is None:  # pragma: no cover - proteção defensiva
+                error_message = "Não foi possível atualizar a senha."
+            else:
+                record = updated
+                _start_session(record)
+                _clear_login_failures(
+                    request.remote_addr or "desconhecido"
+                )
+                logger.info(
+                    "Senha do administrador %s redefinida localmente.",
+                    record["username"],
+                )
+                flash("Senha alterada com sucesso.", "success")
+                return redirect(url_for("cameras"))
 
         return (
             render_template(
@@ -1722,10 +2419,11 @@ def recover() -> str | Response:
 
 
 @app.route("/conta/senha", methods=["GET", "POST"])
+@admin_required
 def change_password() -> str | Response:
-    record = _current_auth()
+    record = _current_user()
     if record is None:
-        return redirect(url_for("setup"))
+        return redirect(url_for("login"))
 
     error_message = None
 
@@ -1742,11 +2440,15 @@ def change_password() -> str | Response:
                 error_message = "As senhas não coincidem."
 
         if error_message is None:
-            record = _save_auth(record["username"], password)
-            _start_session(record)
-            logger.info("Senha alterada por %s.", record["username"])
-            flash("Senha alterada com sucesso.", "success")
-            return redirect(url_for("cameras"))
+            updated = _update_auth_user_password(record["username"], password)
+            if updated is None:  # pragma: no cover - proteção defensiva
+                error_message = "Não foi possível atualizar a senha."
+            else:
+                record = updated
+                _start_session(record)
+                logger.info("Senha alterada por %s.", record["username"])
+                flash("Senha alterada com sucesso.", "success")
+                return redirect(url_for("cameras"))
 
         return (
             render_template("password.html", error_message=error_message),
@@ -1754,6 +2456,118 @@ def change_password() -> str | Response:
         )
 
     return render_template("password.html", error_message=None)
+
+
+@app.route("/usuarios")
+@admin_required
+def users_page() -> str:
+    users = sorted(
+        _all_auth_users(),
+        key=lambda user: (
+            0 if user.get("role") == AUTH_ROLE_ADMIN else 1,
+            user["username"].casefold(),
+        ),
+    )
+    return render_template(
+        "users.html",
+        users=users,
+        current_username=session.get("_auth_user"),
+    )
+
+
+@app.route("/usuarios/adicionar", methods=["POST"])
+@admin_required
+def add_user() -> Response:
+    username = (request.form.get("username") or "").strip()
+    password = request.form.get("password") or ""
+    confirmation = request.form.get("confirmation") or ""
+
+    error_message = _validate_new_username(username)
+    if error_message is None:
+        error_message = _validate_new_password(password)
+    if error_message is None and not _secure_compare(password, confirmation):
+        error_message = "As senhas não coincidem."
+    if error_message is None and _find_auth_user(username) is not None:
+        error_message = "Já existe uma conta com esse usuário."
+
+    if error_message is not None:
+        flash(error_message, "danger")
+        return redirect(url_for("users_page"))
+
+    record = _create_auth_user(username, password)
+    if record is None:
+        flash("Não foi possível criar a conta.", "danger")
+        return redirect(url_for("users_page"))
+
+    logger.info("Conta de convidado criada: %s.", record["username"])
+    flash(
+        f"Conta '{record['username']}' criada. Ela já pode entrar como convidado.",
+        "success",
+    )
+    return redirect(url_for("users_page"))
+
+
+@app.route("/usuarios/senha", methods=["POST"])
+@admin_required
+def reset_user_password() -> Response:
+    target = _find_auth_user((request.form.get("username") or "").strip())
+    password = request.form.get("password") or ""
+    confirmation = request.form.get("confirmation") or ""
+
+    if target is None:
+        flash("Usuário não encontrado.", "danger")
+        return redirect(url_for("users_page"))
+
+    if target.get("role") == AUTH_ROLE_ADMIN:
+        flash(
+            "Para a conta de administrador, use a opção 'Alterar senha'.",
+            "warning",
+        )
+        return redirect(url_for("users_page"))
+
+    error_message = _validate_new_password(password)
+    if error_message is None and not _secure_compare(password, confirmation):
+        error_message = "As senhas não coincidem."
+
+    if error_message is not None:
+        flash(error_message, "danger")
+        return redirect(url_for("users_page"))
+
+    updated = _update_auth_user_password(target["username"], password)
+    if updated is None:
+        flash("Não foi possível atualizar a senha.", "danger")
+        return redirect(url_for("users_page"))
+
+    logger.info("Senha redefinida pelo administrador para %s.", updated["username"])
+    flash(
+        f"Senha de '{updated['username']}' atualizada. As sessões abertas "
+        "dessa conta serão encerradas.",
+        "success",
+    )
+    return redirect(url_for("users_page"))
+
+
+@app.route("/usuarios/remover", methods=["POST"])
+@admin_required
+def remove_user() -> Response:
+    target = _find_auth_user((request.form.get("username") or "").strip())
+
+    if target is None:
+        flash("Usuário não encontrado.", "danger")
+        return redirect(url_for("users_page"))
+
+    if target.get("role") == AUTH_ROLE_ADMIN:
+        flash("A conta de administrador não pode ser removida.", "warning")
+        return redirect(url_for("users_page"))
+
+    removed, error_message = _delete_auth_user(target["username"])
+    if not removed:
+        flash(error_message or "Não foi possível remover a conta.", "danger")
+        return redirect(url_for("users_page"))
+
+    logger.info("Conta removida: %s.", target["username"])
+    flash(f"Conta '{target['username']}' removida.", "success")
+    return redirect(url_for("users_page"))
 
 
 @app.route("/logout", methods=["POST"])
@@ -1789,6 +2603,10 @@ def cameras() -> str:
     if record_root and not os.access(record_root, os.W_OK):
         root_warning = "Sem permissão de escrita no diretório de gravações; a limpeza pode falhar."
 
+    disk = _disk_usage_info(record_root) if record_root else None
+    disk_warning = _disk_warning(disk, system)
+    stale_after_hours = float(system.get("stale_after_hours", 0) or 0)
+
     cameras = []
     if record_root:
         try:
@@ -1803,10 +2621,32 @@ def cameras() -> str:
                 folders,
                 key=lambda item: aliases.get(item.name, item.name).lower(),
             ):
+                try:
+                    recording_count, latest = _scan_camera_recordings(entry.path)
+                except OSError:
+                    recording_count, latest = 0, None
+
+                status = "empty"
+                status_label = "Sem gravações"
+                last_recording = None
+                if latest is not None:
+                    last_recording = datetime.fromtimestamp(latest)
+                    age_hours = max(0.0, (time.time() - latest) / 3600.0)
+                    if stale_after_hours > 0 and age_hours > stale_after_hours:
+                        status = "stale"
+                        status_label = f"Sem gravação há {age_hours:.0f} h"
+                    else:
+                        status = "ok"
+                        status_label = "Gravando"
+
                 cameras.append(
                     {
                         "original_name": entry.name,
                         "friendly_name": aliases.get(entry.name, entry.name),
+                        "recording_count": recording_count,
+                        "last_recording": last_recording,
+                        "status": status,
+                        "status_label": status_label,
                     }
                 )
         except OSError as exc:
@@ -1821,6 +2661,8 @@ def cameras() -> str:
         root_error=root_error,
         root_warning=root_warning,
         root_configured=bool(system["record_root"].strip()),
+        disk=disk,
+        disk_warning=disk_warning,
     )
 
 
@@ -1843,23 +2685,20 @@ def view_camera(folder_name: str) -> str:
         abort(404)
 
     try:
-        with os.scandir(folder_path) as entries:
-            filenames = [
-                entry.name
-                for entry in entries
-                if entry.is_file(follow_symlinks=False)
-                and entry.name.lower().endswith(".mp4")
-            ]
+        recordings = _list_recording_files(folder_path)
     except OSError as exc:
         logger.warning("Falha ao listar a câmera %s: %s", folder_path, exc)
         abort(503, description="Não foi possível ler as gravações desta câmera.")
 
     videos = [
         {
-            "filename": filename,
-            "datetime": parse_filename(filename),
+            "filename": relative,
+            "display_name": display_name,
+            "datetime": parse_filename(display_name),
         }
-        for filename in sorted(filenames, reverse=True)
+        for relative, display_name in sorted(
+            recordings, key=lambda item: item[0], reverse=True
+        )
     ]
 
     search = request.args.get("search", "").lower()
@@ -1893,7 +2732,7 @@ def view_camera(folder_name: str) -> str:
     )
 
 
-@app.route("/video/<folder_name>/<filename>")
+@app.route("/video/<folder_name>/<path:filename>")
 def stream_video(folder_name: str, filename: str) -> Response:
     config = load_config()
     record_root, _ = check_record_root(config["system"]["record_root"])
@@ -1917,7 +2756,7 @@ def stream_video(folder_name: str, filename: str) -> Response:
         abort(404)
 
 
-@app.route("/download/<folder_name>/<filename>")
+@app.route("/download/<folder_name>/<path:filename>")
 def download_video(folder_name: str, filename: str) -> Response:
     """Baixa o vídeo original, útil quando o navegador não abre o codec."""
 
@@ -1936,7 +2775,7 @@ def download_video(folder_name: str, filename: str) -> Response:
             file_path,
             mimetype="video/mp4",
             as_attachment=True,
-            download_name=filename,
+            download_name=os.path.basename(filename.replace("\\", "/")),
             conditional=True,
             max_age=0,
         )
@@ -1944,7 +2783,157 @@ def download_video(folder_name: str, filename: str) -> Response:
         abort(404)
 
 
+@app.route("/delete_recording", methods=["POST"])
+@admin_required
+def delete_recording() -> Response:
+    """Exclui uma gravação específica pela interface (somente administrador)."""
+
+    folder_name = (request.form.get("folder_name") or "").strip()
+    filename = (request.form.get("filename") or "").strip()
+    search = (request.form.get("search") or "").strip()
+
+    if _is_bad_component(folder_name) or not filename:
+        abort(400, description="Gravação inválida.")
+
+    config = load_config()
+    record_root, root_error = check_record_root(config["system"]["record_root"])
+    if record_root is None:
+        abort(503, description=root_error or "Diretório de gravações indisponível.")
+
+    try:
+        folder_path, file_path = safe_video_path(record_root, folder_name, filename)
+    except (ValueError, FileNotFoundError, OSError):
+        abort(404, description="Gravação não encontrada.")
+
+    active_grace = _env_int("ACTIVE_FILE_GRACE_SECONDS", 600, minimum=0)
+    try:
+        file_stat = os.lstat(file_path)
+    except OSError:
+        abort(404, description="Gravação não encontrada.")
+
+    if not stat.S_ISREG(file_stat.st_mode) or stat.S_ISLNK(file_stat.st_mode):
+        abort(400, description="Arquivo inválido.")
+
+    if time.time() - file_stat.st_mtime < active_grace:
+        flash(
+            "Essa gravação foi modificada há menos de 10 minutos e ainda pode "
+            "estar sendo finalizada. Tente novamente mais tarde.",
+            "warning",
+        )
+        return redirect(url_for("view_camera", folder_name=folder_name, search=search))
+
+    try:
+        os.remove(file_path)
+    except OSError as exc:
+        logger.warning("Falha ao excluir gravação %s: %s", file_path, exc)
+        flash("Não foi possível excluir a gravação.", "danger")
+        return redirect(url_for("view_camera", folder_name=folder_name, search=search))
+
+    _remove_empty_recording_dirs(record_root)
+    _invalidate_camera_scan(folder_path)
+    logger.info("Gravação excluída pelo administrador: %s", file_path)
+    flash("Gravação excluída.", "success")
+    return redirect(url_for("view_camera", folder_name=folder_name, search=search))
+
+
+def _browse_roots() -> list[dict[str, str]]:
+    """Lista as unidades/raízes exibidas ao abrir o seletor de pastas."""
+
+    roots: list[dict[str, str]] = []
+
+    def add(name: str, path: Path) -> None:
+        try:
+            if not path.is_dir():
+                return
+        except OSError:
+            return
+
+        entry = {"name": name, "path": str(path)}
+        if entry not in roots:
+            roots.append(entry)
+
+    if os.name == "nt":
+        for letter in string.ascii_uppercase:
+            add(f"{letter}:", Path(f"{letter}:\\"))
+        return roots
+
+    add("Raiz do sistema (/)", Path("/"))
+    add("Minha pasta pessoal", Path.home())
+    for mount in (Path("/media"), Path("/mnt"), Path("/run/media")):
+        add(str(mount), mount)
+    return roots
+
+
+@app.route("/browse_folders")
+@admin_required
+def browse_folders() -> Response | tuple[Response, int]:
+    """Lista pastas do computador para o seletor da tela de configurações."""
+
+    raw_path = (request.args.get("path") or "").strip()
+    roots = _browse_roots()
+
+    if not raw_path:
+        return jsonify(
+            {
+                "path": "",
+                "parent": None,
+                "roots": roots,
+                "entries": roots,
+                "is_root_list": True,
+            }
+        )
+
+    candidate = Path(os.path.expanduser(raw_path))
+    if not candidate.is_absolute():
+        return jsonify({"error": "O caminho precisa ser absoluto."}), 400
+
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return jsonify({"error": "Pasta não encontrada ou sem acesso."}), 404
+
+    if not resolved.is_dir():
+        return jsonify({"error": "O caminho informado não é uma pasta."}), 400
+
+    if not os.access(resolved, os.R_OK | os.X_OK):
+        return jsonify({"error": "Sem permissão para abrir esta pasta."}), 403
+
+    entries: list[dict[str, str]] = []
+    try:
+        with os.scandir(resolved) as iterator:
+            for entry in iterator:
+                try:
+                    if entry.is_dir(follow_symlinks=True):
+                        entries.append(
+                            {"name": entry.name, "path": entry.path}
+                        )
+                except OSError:
+                    continue
+    except OSError:
+        return jsonify({"error": "Não foi possível ler esta pasta."}), 403
+
+    entries.sort(key=lambda item: item["name"].casefold())
+
+    parent = None
+    try:
+        if resolved.parent != resolved:
+            parent = str(resolved.parent)
+    except OSError:
+        parent = None
+
+    return jsonify(
+        {
+            "path": str(resolved),
+            "parent": parent,
+            "roots": roots,
+            "entries": entries,
+            "is_root_list": False,
+        }
+    )
+
+
 @app.route("/config", methods=["GET", "POST"])
+@admin_required
 def config_page() -> str | Response:
     config = load_config()
     system = config["system"]
@@ -1959,6 +2948,16 @@ def config_page() -> str | Response:
         values: dict[str, Any] = {
             "record_root": system["record_root"],
             "retention_days": system["retention_days"],
+            "min_free_gb": system.get("min_free_gb", DEFAULT_MIN_FREE_GB),
+            "min_free_percent": system.get(
+                "min_free_percent", DEFAULT_MIN_FREE_PERCENT
+            ),
+            "space_cleanup_enabled": bool(
+                system.get("space_cleanup_enabled", True)
+            ),
+            "stale_after_hours": system.get(
+                "stale_after_hours", DEFAULT_STALE_AFTER_HOURS
+            ),
             "live_viewer_enabled": bool(live.get("enabled", True)),
             "live_viewer_base_url": str(live.get("base_url") or DEFAULT_LIVE_VIEWER_URL),
             "live_viewer_auto_start": bool(live.get("auto_start", True)),
@@ -1973,6 +2972,10 @@ def config_page() -> str | Response:
     if request.method == "POST":
         raw_root = request.form.get("record_root", "") or ""
         raw_retention = request.form.get("retention_days", "") or ""
+        raw_min_free_gb = request.form.get("min_free_gb", "") or ""
+        raw_min_free_percent = request.form.get("min_free_percent", "") or ""
+        raw_stale_after_hours = request.form.get("stale_after_hours", "") or ""
+        space_cleanup_enabled = request.form.get("space_cleanup_enabled") == "on"
         live_enabled = request.form.get("live_viewer_enabled") == "on"
         live_auto_start = request.form.get("live_viewer_auto_start") == "on"
         raw_viewer_dir = (request.form.get("live_viewer_viewer_dir", "") or "").strip()
@@ -1981,6 +2984,10 @@ def config_page() -> str | Response:
         form_values = {
             "record_root": raw_root,
             "retention_days": raw_retention,
+            "min_free_gb": raw_min_free_gb,
+            "min_free_percent": raw_min_free_percent,
+            "space_cleanup_enabled": space_cleanup_enabled,
+            "stale_after_hours": raw_stale_after_hours,
             "live_viewer_enabled": live_enabled,
             "live_viewer_auto_start": live_auto_start,
             "live_viewer_base_url": raw_live_url or DEFAULT_LIVE_VIEWER_URL,
@@ -2002,6 +3009,27 @@ def config_page() -> str | Response:
         try:
             record_root = validate_record_root(raw_root)
             retention_days = parse_retention(raw_retention)
+            min_free_gb = parse_float_range(
+                raw_min_free_gb,
+                "Espaço livre mínimo (GB)",
+                0.0,
+                1_000_000.0,
+                DEFAULT_MIN_FREE_GB,
+            )
+            min_free_percent = parse_float_range(
+                raw_min_free_percent,
+                "Percentual livre mínimo",
+                0.0,
+                99.0,
+                DEFAULT_MIN_FREE_PERCENT,
+            )
+            stale_after_hours = parse_float_range(
+                raw_stale_after_hours,
+                "Horas sem gravação para alertar",
+                0.0,
+                24.0 * 365.0,
+                DEFAULT_STALE_AFTER_HOURS,
+            )
         except ValueError as exc:
             return render_error(str(exc))
 
@@ -2030,6 +3058,10 @@ def config_page() -> str | Response:
         def mutate(current: dict[str, Any]) -> None:
             current["system"]["record_root"] = record_root
             current["system"]["retention_days"] = retention_days
+            current["system"]["min_free_gb"] = min_free_gb
+            current["system"]["min_free_percent"] = min_free_percent
+            current["system"]["space_cleanup_enabled"] = space_cleanup_enabled
+            current["system"]["stale_after_hours"] = stale_after_hours
             current.setdefault("live_viewer", {})
             current["live_viewer"]["enabled"] = live_enabled
             current["live_viewer"]["base_url"] = raw_live_url
@@ -2039,9 +3071,15 @@ def config_page() -> str | Response:
         update_config(mutate)
         logger.info(
             "Configuração atualizada: record_root=%s, retention_days=%s, "
-            "live_viewer_enabled=%s, live_viewer_auto_start=%s",
+            "min_free_gb=%s, min_free_percent=%s, space_cleanup=%s, "
+            "stale_after_hours=%s, live_viewer_enabled=%s, "
+            "live_viewer_auto_start=%s",
             record_root,
             retention_days,
+            min_free_gb,
+            min_free_percent,
+            space_cleanup_enabled,
+            stale_after_hours,
             live_enabled,
             live_auto_start,
         )
@@ -2058,16 +3096,22 @@ def config_page() -> str | Response:
     if record_root_path and not os.access(record_root_path, os.W_OK):
         root_warning = "Sem permissão de escrita no diretório de gravações; a limpeza pode falhar."
 
+    disk = _disk_usage_info(record_root_path) if record_root_path else None
+    disk_warning = _disk_warning(disk, system)
+
     return render_template(
         "config.html",
         config=form_config(),
         record_root_error=root_error,
         record_root_warning=root_warning,
+        disk=disk,
+        disk_warning=disk_warning,
         error_message=None,
     )
 
 
 @app.route("/rename_folder", methods=["POST"])
+@admin_required
 def rename_folder() -> Response:
     folder_name = (request.form.get("folder_name") or "").strip()
     new_friendly = (request.form.get("new_name") or "").strip()
@@ -2191,6 +3235,52 @@ def _proxy_live_viewer(subpath: str = "") -> Response:
 
     status = getattr(upstream, "status", 200)
 
+    passthrough = {}
+    excluded = _LIVE_PROXY_HOP_BY_HOP | {"content-encoding", "content-length"}
+    for key, value in upstream.headers.items():
+        if key.lower() in excluded:
+            continue
+        if key.lower() == "location":
+            value = rewrite_location(value)
+        passthrough[key] = value
+
+    content_type = str(upstream.headers.get("Content-Type") or "").lower()
+
+    # Para os convidados, apenas esconde os controles de edição do viewer. A
+    # autorização real acontece no bloqueio de POST logo abaixo.
+    if (
+        request.method == "GET"
+        and content_type.startswith("text/html")
+        and not _is_admin()
+    ):
+        try:
+            body = upstream.read()
+        finally:
+            try:
+                upstream.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+        text = body.decode("utf-8", errors="replace")
+        style = (
+            "<style>"
+            "#add-camera-btn,"
+            ".settings-gear,"
+            '[data-role="rename"],'
+            '[data-role="remove"],'
+            '[data-role="retry"]'
+            "{display:none !important;}"
+            "</style>"
+        )
+        if "</head>" in text:
+            text = text.replace("</head>", style + "</head>", 1)
+        else:
+            text = style + text
+
+        resp = Response(text, status=status, headers=passthrough)
+        resp.headers.pop("Content-Length", None)
+        return resp
+
     def generate():
         try:
             while True:
@@ -2204,15 +3294,6 @@ def _proxy_live_viewer(subpath: str = "") -> Response:
             except Exception:  # noqa: BLE001
                 pass
 
-    passthrough = {}
-    excluded = _LIVE_PROXY_HOP_BY_HOP | {"content-encoding", "content-length"}
-    for key, value in upstream.headers.items():
-        if key.lower() in excluded:
-            continue
-        if key.lower() == "location":
-            value = rewrite_location(value)
-        passthrough[key] = value
-
     resp = Response(generate(), status=status, headers=passthrough)
     resp.headers.pop("Content-Length", None)
     return resp
@@ -2222,6 +3303,24 @@ def _proxy_live_viewer(subpath: str = "") -> Response:
 @app.route("/ao-vivo/", defaults={"subpath": ""}, methods=["GET", "POST"])
 @app.route("/ao-vivo/<path:subpath>", methods=["GET", "POST"])
 def live_viewer_proxy(subpath: str) -> Response:
+    if not _is_admin():
+        if request.method not in {"GET", "HEAD"}:
+            abort(
+                403,
+                description=(
+                    "Apenas o administrador pode alterar as câmeras ao vivo."
+                ),
+            )
+        # A ficha completa da câmera inclui a senha salva; só o administrador
+        # pode consultá-la (o player usa /api/status, que não expõe segredo).
+        if re.fullmatch(r"api/cameras/[^/]+/?", subpath.strip("/")):
+            abort(
+                403,
+                description=(
+                    "Apenas o administrador pode ver as configurações "
+                    "das câmeras."
+                ),
+            )
     return _proxy_live_viewer(subpath)
 
 
@@ -2322,18 +3421,22 @@ def _viewer_dir_candidates(configured: str = "") -> list[Path]:
     return unique
 
 
+def _is_viewer_dir(candidate: Path) -> bool:
+    return (candidate / "app.py").is_file() and (
+        candidate / "camera_manager.py"
+    ).is_file()
+
+
 def _find_viewer_dir(configured: str = "") -> Path | None:
     if configured:
         try:
             candidate = Path(os.path.expanduser(configured)).resolve()
         except OSError:
             candidate = Path(os.path.expanduser(configured))
-        if (candidate / "app.py").is_file() and (candidate / "config.json").is_file():
-            return candidate
-        return None
+        return candidate if _is_viewer_dir(candidate) else None
 
     for candidate in _viewer_dir_candidates():
-        if (candidate / "app.py").is_file() and (candidate / "config.json").is_file():
+        if _is_viewer_dir(candidate):
             return candidate
     return None
 
@@ -2347,8 +3450,96 @@ def _viewer_python() -> str | None:
     return shutil.which("python3") or shutil.which("python")
 
 
-def _open_viewer_log(viewer_dir: Path):
-    logs_dir = viewer_dir / "logs"
+def _bundled_ffmpeg() -> str | None:
+    """Procura um FFmpeg junto ao executável/pacote antes de usar o PATH."""
+    exe_names = ("ffmpeg.exe", "ffmpeg") if os.name == "nt" else ("ffmpeg", "ffmpeg.exe")
+    candidates: list[Path] = []
+    for base in (APP_DIR, RESOURCE_DIR):
+        for folder in ("bin", "vendor/ffmpeg", "ffmpeg"):
+            for exe_name in exe_names:
+                candidates.append(base / folder / exe_name)
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def _run_live_viewer(argv: list[str]) -> int:
+    """Executa o Live Viewer no mesmo processo (usado pelo executável único)."""
+    import runpy
+
+    live = {}
+    try:
+        live = load_config().get("live_viewer") or {}
+    except Exception:  # noqa: BLE001
+        live = {}
+
+    viewer_dir = _find_viewer_dir(str(live.get("viewer_dir") or ""))
+    if viewer_dir is None:
+        print(
+            "Pasta do Live Viewer não encontrada no pacote (live_viewer/app.py).",
+            file=sys.stderr,
+        )
+        return 2
+
+    data_dir = _viewer_data_dir(viewer_dir)
+    os.environ.setdefault("LYSEC_VIEWER_DATA", str(data_dir))
+    bundled = _bundled_ffmpeg()
+    if bundled:
+        os.environ.setdefault("LYSEC_FFMPEG", bundled)
+
+    viewer_app = viewer_dir / "app.py"
+    if not viewer_app.is_file():
+        print(f"Live Viewer não encontrado em {viewer_app}.", file=sys.stderr)
+        return 2
+
+    sys.path.insert(0, str(viewer_dir))
+    saved_argv = sys.argv
+    sys.argv = [str(viewer_app), *argv]
+    try:
+        runpy.run_path(str(viewer_app), run_name="__main__")
+    except SystemExit as exc:
+        code = exc.code
+        return int(code) if isinstance(code, int) else (0 if code is None else 1)
+    finally:
+        sys.argv = saved_argv
+    return 0
+
+
+def _viewer_data_dir(viewer_dir: Path) -> Path:
+    """Pasta gravável do viewer (config, senhas, streams, logs, eventos)."""
+    env = os.environ.get("LYSEC_VIEWER_DATA", "").strip()
+    if env:
+        return Path(env).expanduser().resolve()
+    if FROZEN:
+        return (DATA_DIR / "live_viewer").resolve()
+    # Em desenvolvimento, mantém tudo dentro de live_viewer/ como antes.
+    return viewer_dir.resolve()
+
+
+def _ensure_viewer_data(viewer_dir: Path, data_dir: Path) -> None:
+    """Cria a pasta de dados e um config inicial sem câmeras, se necessário."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    config_path = data_dir / "config.json"
+    if config_path.exists():
+        return
+    example = viewer_dir / "config.example.json"
+    try:
+        if example.is_file():
+            shutil.copyfile(example, config_path)
+        else:
+            config_path.write_text(
+                '{\n  "server": {"host": "127.0.0.1", "port": 8088},\n'
+                '  "cameras": []\n}\n',
+                encoding="utf-8",
+            )
+        logger.info("Configuração inicial do Live Viewer criada em %s", config_path)
+    except OSError as exc:
+        logger.warning("Não foi possível criar %s: %s", config_path, exc)
+
+
+def _open_viewer_log(data_dir: Path):
+    logs_dir = data_dir / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
     log_path = logs_dir / "central_sidecar.log"
     fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
@@ -2454,28 +3645,40 @@ def _ensure_live_viewer() -> bool:
         )
         return False
 
-    host, port = endpoint
+    data_dir = _viewer_data_dir(viewer_dir)
     try:
-        log_path, log_handle = _open_viewer_log(viewer_dir)
+        _ensure_viewer_data(viewer_dir, data_dir)
     except OSError as exc:
-        logger.warning("Não foi possível abrir o log do Live Viewer: %s", exc)
+        logger.warning("Não foi possível preparar a pasta do Live Viewer: %s", exc)
         return False
 
+    # Em modo empacotado não dependemos de um Python instalado: o próprio
+    # executável roda o viewer com --live-viewer.
+    runner = [sys.executable, "--live-viewer"] if FROZEN else [python, str(viewer_dir / "app.py")]
     command = [
-        python,
-        str(viewer_dir / "app.py"),
+        *runner,
         "--config",
-        str(viewer_dir / "config.json"),
+        str(data_dir / "config.json"),
         "--secrets",
-        str(viewer_dir / "secrets.json"),
+        str(data_dir / "secrets.json"),
         "--host",
         host,
         "--port",
         str(port),
     ]
+    try:
+        log_path, log_handle = _open_viewer_log(data_dir)
+    except OSError as exc:
+        logger.warning("Não foi possível abrir o log do Live Viewer: %s", exc)
+        return False
+
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
     env["LIVE_VIEWER_PARENT_PID"] = str(os.getpid())
+    env["LYSEC_VIEWER_DATA"] = str(data_dir)
+    bundled_ffmpeg = _bundled_ffmpeg()
+    if bundled_ffmpeg and not env.get("LYSEC_FFMPEG"):
+        env["LYSEC_FFMPEG"] = bundled_ffmpeg
     kwargs: dict[str, Any] = {
         "cwd": str(viewer_dir),
         "stdin": subprocess.DEVNULL,
@@ -2791,9 +3994,11 @@ def cmd_set_password() -> int:
 
     O caminho normal é pela tela de primeiro acesso no navegador. Este comando
     serve apenas como alternativa para quem não consegue abrir a interface.
+    Se o usuário informado já existir, mantém o papel atual; se for novo, cria
+    um administrador.
     """
 
-    current = _current_auth()
+    current = _primary_admin()
     default_user = current["username"] if current else "admin"
 
     print("=== Configuração de acesso da Central de Câmeras ===")
@@ -2821,12 +4026,28 @@ def cmd_set_password() -> int:
         return 1
 
     try:
-        _save_auth(username, password)
+        existing = _find_auth_user(username)
+        if existing is not None:
+            record = _update_auth_user_password(existing["username"], password)
+            if record is None:
+                print("Não foi possível atualizar a senha.", file=sys.stderr)
+                return 1
+        else:
+            record = _create_auth_user(
+                username, password, role=AUTH_ROLE_ADMIN
+            )
+            if record is None:
+                print("Não foi possível criar a conta.", file=sys.stderr)
+                return 1
     except OSError as exc:
         print(f"Não foi possível gravar {AUTH_FILE}: {exc}", file=sys.stderr)
         return 1
 
     print(f"\nAcesso configurado com sucesso em {AUTH_FILE}.")
+    print(
+        f"Usuário: {record['username']} "
+        f"({AUTH_ROLE_LABELS.get(record.get('role'), '')})."
+    )
     print("Reinicie a Central de Câmeras para aplicar.")
     return 0
 
@@ -2847,6 +4068,9 @@ def ensure_config_file() -> None:
 
 
 def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1].lower() == "--live-viewer":
+        raise SystemExit(_run_live_viewer(sys.argv[2:]))
+
     if (
         len(sys.argv) > 1
         and sys.argv[1].lower() in {"hash-password", "hash_password"}

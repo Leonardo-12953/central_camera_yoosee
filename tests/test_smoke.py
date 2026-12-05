@@ -1,0 +1,183 @@
+"""Testes rápidos de segurança e manutenção (sem tocar nos dados reais).
+
+Rode com:
+
+    python -m unittest discover -s tests -v
+"""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+PROJECT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT))
+
+import app as central  # noqa: E402
+
+VIEWER_DIR = PROJECT / "live_viewer"
+sys.path.insert(0, str(VIEWER_DIR))
+
+import camera_manager  # noqa: E402
+
+
+class SafePathTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.camera = self.root / "cam1"
+        self.sub = self.camera / "2026_12_04" / "10"
+        self.sub.mkdir(parents=True)
+        self.video = self.sub / "clip.mp4"
+        self.video.write_bytes(b"x" * 256)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_nested_recording_is_found(self) -> None:
+        folder, path = central.safe_video_path(
+            str(self.root), "cam1", "2026_12_04/10/clip.mp4"
+        )
+        self.assertEqual(Path(path), self.video)
+        self.assertEqual(Path(folder), self.camera)
+
+    def test_path_traversal_is_blocked(self) -> None:
+        bad_paths = [
+            "../config.json",
+            "../../etc/passwd.mp4",
+            "2026_12_04/../../x.mp4",
+            "/etc/passwd.mp4",
+            "a\\..\\..\\x.mp4",
+        ]
+        for bad in bad_paths:
+            with self.subTest(path=bad):
+                with self.assertRaises((ValueError, FileNotFoundError, OSError)):
+                    central.safe_video_path(str(self.root), "cam1", bad)
+
+    def test_bad_components_are_rejected(self) -> None:
+        for name in ("../", "..", "a/b", "a\\b", "", "CON", "arquivo.", "a:b"):
+            with self.subTest(name=name):
+                self.assertTrue(central._is_bad_component(name))
+
+
+class ScanTests(unittest.TestCase):
+    def test_scan_is_recursive_and_ignores_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            camera = Path(tmp) / "cam"
+            (camera / "2026_12_04" / "10").mkdir(parents=True)
+            (camera / "2026_12_04" / "10" / "a.mp4").write_bytes(b"a")
+            (camera / "2026_12_04" / "11").mkdir(parents=True)
+            (camera / "2026_12_04" / "11" / "b.MP4").write_bytes(b"b")
+            (camera / "notes.txt").write_text("ignorar")
+
+            count, latest = central._scan_camera_recordings(camera, use_cache=False)
+            self.assertEqual(count, 2)
+            self.assertIsNotNone(latest)
+
+
+class PurgeTests(unittest.TestCase):
+    def test_remove_empty_dirs_keeps_camera_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            camera = root / "cam1"
+            empty = camera / "2026_12_04" / "10"
+            empty.mkdir(parents=True)
+
+            removed = central._remove_empty_recording_dirs(str(root))
+            self.assertGreaterEqual(removed, 2)
+            self.assertTrue(camera.is_dir(), "a pasta da câmera deve permanecer")
+            self.assertFalse(empty.exists())
+
+    def test_space_purge_removes_oldest_first(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            camera = root / "cam1"
+            camera.mkdir()
+            old = camera / "old.mp4"
+            new = camera / "new.mp4"
+            old.write_bytes(b"o" * 100)
+            new.write_bytes(b"n" * 100)
+            past = time.time() - 10 * 86400
+            os.utime(old, (past, past))
+
+            fake_usage = mock.Mock()
+            fake_usage.total = 10_000
+            fake_usage.used = 9_500
+            fake_usage.free = 500
+            system = {
+                "space_cleanup_enabled": True,
+                "min_free_gb": 0,
+                "min_free_percent": 50,
+            }
+            with mock.patch.object(
+                central, "_disk_usage_info", return_value=central._disk_usage_info(root)
+            ) as usage_mock:
+                usage_mock.return_value = {
+                    "total": fake_usage.total,
+                    "used": fake_usage.used,
+                    "free": fake_usage.free,
+                    "free_percent": 5.0,
+                    "total_label": "10 KB",
+                    "used_label": "9,5 KB",
+                    "free_label": "500 B",
+                }
+                removed = central._purge_for_space(
+                    str(root), system, active_grace=600, dry_run=False
+                )
+
+            self.assertEqual(removed, 1)
+            self.assertFalse(old.exists())
+            self.assertTrue(new.exists(), "gravação recente não pode ser apagada")
+
+
+class ConfigParseTests(unittest.TestCase):
+    def test_retention_limits(self) -> None:
+        self.assertEqual(central.parse_retention(7), 7)
+        with self.assertRaises(ValueError):
+            central.parse_retention("abc")
+        with self.assertRaises(ValueError):
+            central.parse_retention(0)
+
+    def test_float_range_accepts_comma(self) -> None:
+        self.assertEqual(central.parse_float_range("12,5", "x", 0, 100, 1), 12.5)
+        self.assertEqual(central.parse_float_range("", "x", 0, 100, 7), 7)
+        with self.assertRaises(ValueError):
+            central.parse_float_range("200", "x", 0, 100, 1)
+
+
+class ViewerConfigTests(unittest.TestCase):
+    def test_empty_camera_list_is_valid(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "config.json"
+            config_path.write_text(
+                json.dumps({"server": {"port": 8088}, "cameras": []}),
+                encoding="utf-8",
+            )
+            server, _hls, detection, cameras = camera_manager.load_config(config_path)
+            self.assertEqual(cameras, [])
+            self.assertEqual(server.port, 8088)
+            self.assertEqual(detection.event_retention_days, 7)
+
+    def test_event_retention_can_be_disabled(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "config.json"
+            config_path.write_text(
+                json.dumps(
+                    {"cameras": [], "detection": {"event_retention_days": 0}}
+                ),
+                encoding="utf-8",
+            )
+            *_rest, detection, _cameras = camera_manager.load_config(config_path)
+            self.assertEqual(detection.event_retention_days, 0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

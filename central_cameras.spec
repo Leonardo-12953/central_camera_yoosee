@@ -4,6 +4,8 @@ from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_submodules
 
+import os
+
 project_dir = Path(SPECPATH)
 
 # Templates e assets ficam dentro de _internal (onedir). O runtime não extrai
@@ -13,8 +15,8 @@ datas = [
     (str(project_dir / "static"), "static"),
 ]
 
-# O Live Viewer faz parte do mesmo pacote. Segredos, streams e logs são
-# criados no computador de destino e nunca entram no executável.
+# O Live Viewer faz parte do mesmo pacote. Segredos, config real, streams e
+# logs são criados no computador de destino e nunca entram no executável.
 viewer_dir = project_dir / "live_viewer"
 if viewer_dir.is_dir():
     for path in viewer_dir.rglob("*"):
@@ -23,16 +25,25 @@ if viewer_dir.is_dir():
         relative = path.relative_to(viewer_dir)
         if relative.parts[0] in {"streams", "logs", "__pycache__", "models", "events"}:
             continue
-        if path.name == "secrets.json":
+        if path.name in {"secrets.json", "config.json"}:
             continue
         datas.append((str(path), str(Path("live_viewer") / relative.parent)))
+
+# FFmpeg local opcional: coloque ffmpeg.exe em bin/ antes de compilar para
+# distribuir sem depender de instalação no computador de destino.
+binaries = []
+for folder in ("bin", "vendor/ffmpeg", "ffmpeg"):
+    ffmpeg_exe = project_dir / folder / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+    if ffmpeg_exe.is_file():
+        binaries.append((str(ffmpeg_exe), folder))
+        break
 
 hiddenimports = collect_submodules("waitress")
 
 a = Analysis(
     [str(project_dir / "app.py")],
     pathex=[str(project_dir)],
-    binaries=[],
+    binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],

@@ -13,6 +13,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -20,7 +21,63 @@ from urllib.parse import quote
 
 from logging_utils import make_redactor
 
-FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
+
+def _ffmpeg_binary() -> str | None:
+    """Resolve o FFmpeg: variável, pasta do pacote ou PATH.
+
+    A ordem importa para o executável do Windows: um FFmpeg incluído junto ao
+    programa tem prioridade sobre qualquer instalação do sistema.
+    """
+    env = os.environ.get("LYSEC_FFMPEG", "").strip()
+    if env:
+        candidate = Path(env).expanduser()
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+        found = shutil.which(env)
+        if found:
+            return found
+
+    names = ("ffmpeg.exe", "ffmpeg") if os.name == "nt" else ("ffmpeg", "ffmpeg.exe")
+    here = Path(__file__).resolve().parent
+    bases = [here, here.parent]
+    frozen = bool(getattr(sys, "frozen", False))
+    if frozen:
+        bases.append(Path(sys.executable).resolve().parent)
+        meipass = getattr(sys, "_MEIPASS", "")
+        if meipass:
+            bases.append(Path(meipass))
+    for base in bases:
+        for folder in ("bin", "vendor/ffmpeg", "ffmpeg", ""):
+            for name in names:
+                candidate = base / folder / name
+                try:
+                    if candidate.is_file() and os.access(candidate, os.X_OK):
+                        return str(candidate)
+                except OSError:
+                    continue
+
+    return shutil.which("ffmpeg")
+
+
+FFMPEG = _ffmpeg_binary() or "ffmpeg"
+
+
+def _terminate_process(proc, force: bool = False) -> None:
+    """Encerra o FFmpeg do próprio projeto em POSIX ou Windows."""
+    if os.name == "nt":
+        try:
+            proc.kill() if force else proc.terminate()
+        except OSError:
+            pass
+        return
+    sig = signal.SIGKILL if force else signal.SIGTERM
+    try:
+        os.killpg(os.getpgid(proc.pid), sig)
+    except (ProcessLookupError, PermissionError, OSError, AttributeError):
+        try:
+            proc.kill() if force else proc.terminate()
+        except OSError:
+            pass
 
 
 def _double_bitrate(value: str) -> str:
@@ -162,8 +219,12 @@ class FFmpegProcess:
         with self._start_lock:
             if self.is_alive():
                 return self._proc.pid  # type: ignore[union-attr]
-            if shutil.which("ffmpeg") is None:
-                raise RuntimeError("ffmpeg não encontrado no PATH")
+            if _ffmpeg_binary() is None:
+                raise RuntimeError(
+                    "FFmpeg não encontrado. Instale o FFmpeg, coloque o "
+                    "ffmpeg.exe na pasta 'bin' do programa ou defina a "
+                    "variável LYSEC_FFMPEG com o caminho completo."
+                )
             self.out_dir.mkdir(parents=True, exist_ok=True)
             self.log_file.parent.mkdir(parents=True, exist_ok=True)
             self._prepare_output_dir()
@@ -178,14 +239,19 @@ class FFmpegProcess:
                 self._initial_playlist_mtime = self.playlist.stat().st_mtime
             except OSError:
                 self._initial_playlist_mtime = 0.0
-            self._proc = subprocess.Popen(
-                self.build_command(),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                start_new_session=True,
-                close_fds=True,
-            )
+            popen_kwargs = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.PIPE,
+                "close_fds": os.name != "nt",
+            }
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = getattr(
+                    subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+                )
+            else:
+                popen_kwargs["start_new_session"] = True
+            self._proc = subprocess.Popen(self.build_command(), **popen_kwargs)
             self._write_pid_file(self._proc.pid)
             self._reader = threading.Thread(
                 target=self._read_stderr, name=f"ffmpeg-log-{self.spec.id}", daemon=True
@@ -426,24 +492,12 @@ class FFmpegProcess:
             proc = self._proc
             if proc is not None and proc.poll() is None:
                 self.logger.info("[%s] encerrando ffmpeg (pid=%s)", self.spec.id, proc.pid)
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                except (ProcessLookupError, PermissionError, OSError):
-                    try:
-                        proc.terminate()
-                    except OSError:
-                        pass
+                _terminate_process(proc)
                 deadline = time.time() + grace
                 while time.time() < deadline and proc.poll() is None:
                     time.sleep(0.1)
                 if proc.poll() is None:
-                    try:
-                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError, OSError):
-                        try:
-                            proc.kill()
-                        except OSError:
-                            pass
+                    _terminate_process(proc, force=True)
                 try:
                     proc.wait(timeout=3)
                 except subprocess.TimeoutExpired:
@@ -467,12 +521,57 @@ class FFmpegProcess:
             pass
 
 
+def _windows_commandline(pid: int) -> str:
+    """Obtém a linha de comando de um PID no Windows (vazia se indisponível)."""
+    try:
+        result = subprocess.run(
+            ["wmic", "process", "where", f"processid={pid}",
+             "get", "commandline", "/format:list"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            text=True,
+        )
+        return result.stdout if result.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 def cleanup_stale_pidfile(pid_file: Path, marker: str, logger: logging.Logger) -> None:
     """Kill an orphaned ffmpeg from a previous run of *this* project only."""
     try:
         data = json.loads(pid_file.read_text(encoding="utf-8"))
         pid = int(data["pid"])
     except (OSError, ValueError, KeyError, TypeError):
+        try:
+            pid_file.unlink()
+        except OSError:
+            pass
+        return
+
+    if os.name == "nt":
+        # Nunca use os.kill(pid, 0) no Windows: ele encerra o processo.
+        # Só mata se a linha de comando confirmar que é o nosso FFmpeg.
+        cmdline = _windows_commandline(pid)
+        if marker and marker in cmdline:
+            logger.warning("encerrando ffmpeg órfão pid=%s (%s)", pid, marker)
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+        else:
+            logger.warning(
+                "pidfile órfão ignorado no Windows (pid=%s): não foi possível "
+                "confirmar que é o FFmpeg deste projeto",
+                pid,
+            )
         try:
             pid_file.unlink()
         except OSError:

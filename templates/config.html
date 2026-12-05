@@ -22,6 +22,18 @@
 </div>
 {% endif %}
 
+{% if disk_warning %}
+<div class="alert alert-danger" role="alert">
+    <strong>💾 Espaço em disco:</strong> {{ disk_warning }}
+</div>
+{% endif %}
+
+{% if disk %}
+<div class="disk-box" role="status">
+    <span><strong>Disco das gravações:</strong> {{ disk.free_label }} livres de {{ disk.total_label }} ({{ '%.1f'|format(disk.free_percent) }}%)</span>
+</div>
+{% endif %}
+
 <div class="card section">
     <h2>Pasta das gravações</h2>
     <p class="subtitle">
@@ -35,16 +47,22 @@
 
         <div class="field">
             <label for="record_root">Caminho completo da pasta</label>
-            <input
-                type="text"
-                id="record_root"
-                name="record_root"
-                value="{{ config.record_root }}"
-                placeholder="Ex.: D:\Gravacoes  ou  /mnt/hd/gravacoes"
-                required>
+            <div class="path-row">
+                <input
+                    type="text"
+                    id="record_root"
+                    name="record_root"
+                    value="{{ config.record_root }}"
+                    placeholder="Ex.: D:\Gravacoes  ou  /mnt/hd/gravacoes"
+                    required>
+                <button type="button" class="btn" id="browse-folder-btn">
+                    Procurar pasta
+                </button>
+            </div>
             <span class="hint">
                 Exemplos: <code>D:\Gravacoes</code> no Windows ou
-                <code>/mnt/hd/gravacoes</code> no Linux.
+                <code>/mnt/hd/gravacoes</code> no Linux. Você também pode
+                digitar o caminho manualmente.
             </span>
         </div>
 
@@ -66,6 +84,66 @@
             <strong>Atenção:</strong> o programa apaga automaticamente as
             gravações mais antigas que o número de dias escolhido. Essa limpeza
             acontece sozinha, em segundo plano.
+        </div>
+
+        <h2>Proteção contra disco cheio</h2>
+        <p class="subtitle">
+            Quando o espaço livre cair abaixo dos limites abaixo, o programa
+            apaga as gravações mais antigas (sempre respeitando a retenção e
+            sem tocar em arquivos gravados nos últimos 10 minutos).
+        </p>
+
+        <div class="form-row">
+            <div class="field">
+                <label for="min_free_gb">Avisar/purgar abaixo de (GB livres)</label>
+                <input
+                    type="number"
+                    id="min_free_gb"
+                    name="min_free_gb"
+                    value="{{ config.min_free_gb }}"
+                    min="0"
+                    max="1000000"
+                    step="0.5">
+                <span class="hint">Use <code>0</code> para desativar este limite.</span>
+            </div>
+            <div class="field">
+                <label for="min_free_percent">Avisar/purgar abaixo de (% livre)</label>
+                <input
+                    type="number"
+                    id="min_free_percent"
+                    name="min_free_percent"
+                    value="{{ config.min_free_percent }}"
+                    min="0"
+                    max="99"
+                    step="0.5">
+                <span class="hint">Use <code>0</code> para desativar este limite.</span>
+            </div>
+        </div>
+
+        <div class="field">
+            <label>
+                <input type="checkbox" name="space_cleanup_enabled" {% if config.space_cleanup_enabled %}checked{% endif %}>
+                Apagar gravações antigas automaticamente quando o disco estiver cheio
+            </label>
+            <span class="hint">
+                Se desmarcar, o sistema só avisa; nada é apagado por falta de espaço.
+            </span>
+        </div>
+
+        <div class="field" style="max-width: 320px;">
+            <label for="stale_after_hours">Alertar câmera parada após (horas)</label>
+            <input
+                type="number"
+                id="stale_after_hours"
+                name="stale_after_hours"
+                value="{{ config.stale_after_hours }}"
+                min="0"
+                max="8760"
+                step="0.5">
+            <span class="hint">
+                Na tela inicial, destaca a câmera sem gravação nova há mais tempo
+                que isso. Use <code>0</code> para não alertar.
+            </span>
         </div>
 
         <hr style="margin:1.2rem 0; border:none; border-top:1px solid var(--border, #2a3441);">
@@ -148,13 +226,51 @@
 <div class="card">
     <h2>Acesso ao sistema</h2>
     <p class="subtitle">
-        Usuário atual: <strong>{{ auth_username }}</strong>.
+        Usuário administrador atual: <strong>{{ auth_username }}</strong>.
         A senha pode ser trocada a qualquer momento.
     </p>
     <div class="actions">
-        <a href="{{ url_for('change_password') }}" class="btn">Alterar senha</a>
+        <a href="{{ url_for('change_password') }}" class="btn">Alterar minha senha</a>
+        <a href="{{ url_for('users_page') }}" class="btn btn-primary">Gerenciar usuários</a>
     </div>
 </div>
+
+<dialog id="folder-browser" class="folder-browser" aria-labelledby="folder-browser-title">
+    <div class="folder-browser-head">
+        <h2 id="folder-browser-title">Procurar pasta</h2>
+        <button
+            type="button"
+            class="folder-browser-close"
+            id="folder-browser-close"
+            aria-label="Fechar">×</button>
+    </div>
+
+    <div class="folder-browser-toolbar">
+        <button type="button" class="btn btn-small" id="folder-browser-up">
+            ↑ Subir
+        </button>
+        <span class="folder-browser-path" id="folder-browser-path" title="">
+            Unidades e raiz
+        </span>
+    </div>
+
+    <div
+        class="folder-browser-list"
+        id="folder-browser-list"
+        role="listbox"
+        aria-label="Pastas"></div>
+
+    <p class="folder-browser-error" id="folder-browser-error" role="alert" hidden></p>
+
+    <div class="folder-browser-actions">
+        <button type="button" class="btn" id="folder-browser-cancel">
+            Cancelar
+        </button>
+        <button type="button" class="btn btn-primary" id="folder-browser-select" disabled>
+            Selecionar esta pasta
+        </button>
+    </div>
+</dialog>
 {% endblock %}
 
 {% block scripts %}
@@ -177,5 +293,149 @@
             }
         }
     });
+
+    // --- Navegador de pastas ------------------------------------------------
+    (function () {
+        const input = document.getElementById("record_root");
+        const openButton = document.getElementById("browse-folder-btn");
+        const dialog = document.getElementById("folder-browser");
+
+        if (!input || !openButton || !dialog) {
+            return;
+        }
+
+        const closeButton = document.getElementById("folder-browser-close");
+        const cancelButton = document.getElementById("folder-browser-cancel");
+        const upButton = document.getElementById("folder-browser-up");
+        const pathLabel = document.getElementById("folder-browser-path");
+        const list = document.getElementById("folder-browser-list");
+        const selectButton = document.getElementById("folder-browser-select");
+        const errorLabel = document.getElementById("folder-browser-error");
+        const browseUrl = "{{ url_for('browse_folders') }}";
+
+        let current = null;
+
+        function setError(message) {
+            if (message) {
+                errorLabel.textContent = message;
+                errorLabel.hidden = false;
+            } else {
+                errorLabel.textContent = "";
+                errorLabel.hidden = true;
+            }
+        }
+
+        function openDialog() {
+            setError("");
+            if (typeof dialog.showModal === "function") {
+                dialog.showModal();
+            } else {
+                dialog.setAttribute("open", "open");
+            }
+            loadFolder("");
+        }
+
+        function closeDialog() {
+            if (typeof dialog.close === "function") {
+                dialog.close();
+            } else {
+                dialog.removeAttribute("open");
+            }
+        }
+
+        function render(data) {
+            current = data;
+            pathLabel.textContent = data.path || "Unidades e raiz";
+            pathLabel.title = data.path || "Unidades e raiz";
+            upButton.disabled = Boolean(data.is_root_list);
+            selectButton.disabled = Boolean(data.is_root_list);
+
+            list.innerHTML = "";
+
+            if (!data.entries || data.entries.length === 0) {
+                const empty = document.createElement("p");
+                empty.className = "folder-browser-empty";
+                empty.textContent = "Nenhuma subpasta aqui.";
+                list.appendChild(empty);
+                return;
+            }
+
+            data.entries.forEach(function (item) {
+                const button = document.createElement("button");
+                button.type = "button";
+                button.className = "folder-item";
+                button.setAttribute("role", "option");
+                button.textContent = "📁 " + item.name;
+                button.title = item.path;
+                button.addEventListener("click", function () {
+                    loadFolder(item.path);
+                });
+                list.appendChild(button);
+            });
+        }
+
+        function loadFolder(path) {
+            setError("");
+            list.setAttribute("aria-busy", "true");
+
+            const url = path
+                ? browseUrl + "?path=" + encodeURIComponent(path)
+                : browseUrl;
+
+            fetch(url, { headers: { "Accept": "application/json" } })
+                .then(function (response) {
+                    return response.json().then(function (data) {
+                        return { ok: response.ok, data: data };
+                    });
+                })
+                .then(function (result) {
+                    if (!result.ok || result.data.error) {
+                        setError(
+                            result.data.error ||
+                            "Não foi possível abrir esta pasta."
+                        );
+                        return;
+                    }
+                    render(result.data);
+                })
+                .catch(function () {
+                    setError("Não foi possível abrir esta pasta.");
+                })
+                .finally(function () {
+                    list.removeAttribute("aria-busy");
+                });
+        }
+
+        openButton.addEventListener("click", openDialog);
+        closeButton.addEventListener("click", closeDialog);
+        cancelButton.addEventListener("click", closeDialog);
+
+        upButton.addEventListener("click", function () {
+            if (!current || current.is_root_list) {
+                return;
+            }
+            if (current.parent) {
+                loadFolder(current.parent);
+            } else {
+                loadFolder("");
+            }
+        });
+
+        selectButton.addEventListener("click", function () {
+            if (!current || current.is_root_list || !current.path) {
+                return;
+            }
+            input.value = current.path;
+            input.focus();
+            closeDialog();
+        });
+
+        dialog.addEventListener("click", function (event) {
+            // Fecha ao clicar fora do painel (no fundo do diálogo).
+            if (event.target === dialog) {
+                closeDialog();
+            }
+        });
+    })();
 </script>
 {% endblock %}

@@ -28,7 +28,11 @@
 {% if root_error %}
 <div class="alert alert-warning" role="alert">
     <strong>⚠ Gravações indisponíveis:</strong> {{ root_error }}
+    {% if auth_is_admin %}
     <a href="{{ url_for('config_page') }}">Configurar a pasta agora</a>
+    {% else %}
+    Peça ao administrador para conferir a configuração.
+    {% endif %}
 </div>
 {% elif root_warning %}
 <div class="alert alert-warning" role="alert">
@@ -36,15 +40,40 @@
 </div>
 {% endif %}
 
+{% if disk_warning %}
+<div class="alert alert-danger" role="alert">
+    <strong>💾 Espaço em disco:</strong> {{ disk_warning }}
+    {% if auth_is_admin %}
+    <a href="{{ url_for('config_page') }}">Ajustar retenção</a>
+    {% endif %}
+</div>
+{% endif %}
+
+{% if disk %}
+<div class="disk-box" role="status">
+    <span><strong>Disco das gravações:</strong> {{ disk.free_label }} livres de {{ disk.total_label }} ({{ '%.1f'|format(disk.free_percent) }}%)</span>
+</div>
+{% endif %}
+
 {% if not root_configured %}
 <div class="alert alert-info" role="alert">
     <strong>Primeiro passo:</strong> escolha a pasta onde as câmeras salvam os
-    vídeos. <a href="{{ url_for('config_page') }}">Abrir configurações</a>
+    vídeos.
+    {% if auth_is_admin %}
+    <a href="{{ url_for('config_page') }}">Abrir configurações</a>
+    {% else %}
+    Peça ao administrador para configurar.
+    {% endif %}
 </div>
 {% elif not cameras and not root_error %}
 <div class="alert alert-info" role="alert">
-    Nenhuma câmera foi encontrada nesta pasta. Confira se o caminho está
-    correto em <a href="{{ url_for('config_page') }}">Configurações</a>.
+    Nenhuma câmera foi encontrada nesta pasta.
+    {% if auth_is_admin %}
+    Confira se o caminho está correto em
+    <a href="{{ url_for('config_page') }}">Configurações</a>.
+    {% else %}
+    Peça ao administrador para conferir a configuração.
+    {% endif %}
 </div>
 {% endif %}
 
@@ -64,13 +93,29 @@
                 </svg>
                 <h2 title="{{ cam.friendly_name }}">{{ cam.friendly_name }}</h2>
             </div>
-            <span class="badge-status badge-online">🟢 Online</span>
+            {% if cam.status == 'ok' %}
+            <span class="badge-status badge-online" title="{{ cam.status_label }}">🟢 Gravando</span>
+            {% elif cam.status == 'stale' %}
+            <span class="badge-status badge-stale" title="{{ cam.status_label }}">🟠 {{ cam.status_label }}</span>
+            {% else %}
+            <span class="badge-status badge-empty" title="{{ cam.status_label }}">⚪ {{ cam.status_label }}</span>
+            {% endif %}
         </div>
+
+        <p class="camera-meta">
+            {% if cam.last_recording %}
+            Última gravação: {{ cam.last_recording.strftime('%d/%m/%Y %H:%M') }}
+            · {{ cam.recording_count }} arquivo(s)
+            {% else %}
+            Nenhuma gravação encontrada nesta pasta.
+            {% endif %}
+        </p>
 
         <a href="{{ url_for('view_camera', folder_name=cam.original_name) }}" class="btn btn-primary btn-block">
             Ver gravações
         </a>
 
+        {% if auth_is_admin %}
         <details class="rename">
             <summary>Renomear câmera</summary>
             <form action="{{ url_for('rename_folder') }}" method="POST">
@@ -89,6 +134,7 @@
                 <button type="submit" class="btn btn-small">Salvar nome</button>
             </form>
         </details>
+        {% endif %}
     </div>
     {% endfor %}
 </div>
