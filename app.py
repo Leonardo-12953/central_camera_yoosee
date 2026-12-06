@@ -54,7 +54,7 @@ try:
 except ImportError:  # Windows
     _fcntl = None
 
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.5.1"
 
 FROZEN = bool(getattr(sys, "frozen", False))
 APP_DIR = (
@@ -374,9 +374,9 @@ if _trusted_hosts:
 #   viewer -> convidado: somente visualiza e baixa gravações (e assiste ao vivo).
 #
 # O arquivo antigo de conta única continua sendo lido e vira o administrador.
-# As variáveis APP_USERNAME/APP_PASSWORD do .env continuam aceitas apenas para
-# quem já usava a versão antiga; elas servem de fallback até uma nova senha ser
-# definida pela interface.
+# Compatibilidade legada: apenas APP_USERNAME + APP_PASSWORD_HASH (.env) são
+# aceitos. APP_PASSWORD em texto puro não é mais suportado; use a interface
+# (auth.json) ou APP_PASSWORD_HASH.
 AUTH_FILE = DATA_DIR / "auth.json"
 AUTH_LOCK = threading.RLock()
 AUTH_MIN_PASSWORD_LENGTH = 8
@@ -391,24 +391,20 @@ AUTH_ROLE_LABELS = {
 }
 
 LEGACY_AUTH_USERNAME = os.environ.get("APP_USERNAME", "").strip()
-LEGACY_AUTH_PASSWORD = os.environ.get("APP_PASSWORD", "")
+_LEGACY_AUTH_PASSWORD_PLAINTEXT = os.environ.get("APP_PASSWORD", "")
 LEGACY_AUTH_PASSWORD_HASH = os.environ.get("APP_PASSWORD_HASH", "").strip()
-LEGACY_AUTH_ENABLED = bool(
-    LEGACY_AUTH_USERNAME
-    and (LEGACY_AUTH_PASSWORD or LEGACY_AUTH_PASSWORD_HASH)
-)
+LEGACY_AUTH_ENABLED = bool(LEGACY_AUTH_USERNAME and LEGACY_AUTH_PASSWORD_HASH)
 
-if LEGACY_AUTH_PASSWORD and LEGACY_AUTH_PASSWORD_HASH:
+if _LEGACY_AUTH_PASSWORD_PLAINTEXT:
     logger.warning(
-        "APP_PASSWORD e APP_PASSWORD_HASH foram definidos; o hash será usado."
+        "APP_PASSWORD (texto puro) não é mais suportado e foi ignorado. "
+        "Defina APP_PASSWORD_HASH (hash) ou use a tela de contas (auth.json)."
     )
 
-if bool(LEGACY_AUTH_USERNAME) != bool(
-    LEGACY_AUTH_PASSWORD or LEGACY_AUTH_PASSWORD_HASH
-):
+if LEGACY_AUTH_USERNAME and not LEGACY_AUTH_PASSWORD_HASH:
     logger.warning(
-        "APP_USERNAME e APP_PASSWORD/APP_PASSWORD_HASH precisam ser definidos "
-        "juntos; as credenciais antigas do .env serão ignoradas."
+        "APP_USERNAME foi definido sem APP_PASSWORD_HASH; as credenciais "
+        "antigas do .env serão ignoradas."
     )
 
 
@@ -507,7 +503,7 @@ def _legacy_auth_user() -> dict[str, str] | None:
     return {
         "username": LEGACY_AUTH_USERNAME,
         "password_hash": LEGACY_AUTH_PASSWORD_HASH,
-        "password": LEGACY_AUTH_PASSWORD,
+        "password": "",
         "role": AUTH_ROLE_ADMIN,
     }
 
@@ -2161,13 +2157,8 @@ def verify_csrf() -> None:
     if request.method not in {"POST", "PUT", "PATCH", "DELETE"}:
         return
 
-    # Ação encaminhada ao visualizador complementar (ex.: reiniciar stream).
-    # Continua exigindo sessão autenticada; o cookie de sessão é SameSite=Lax.
-    if request.endpoint == "live_viewer_proxy":
-        return
-
     expected = session.get("_csrf_token", "")
-    provided = request.form.get("csrf_token", "")
+    provided = request.form.get("csrf_token", "") or request.headers.get("X-CSRF-Token", "")
 
     if not expected or not provided or not _secure_compare(provided, expected):
         abort(400, description="Token CSRF inválido ou expirado. Recarregue a página.")
@@ -2690,41 +2681,60 @@ def view_camera(folder_name: str) -> str:
         logger.warning("Falha ao listar a câmera %s: %s", folder_path, exc)
         abort(503, description="Não foi possível ler as gravações desta câmera.")
 
-    videos = [
-        {
-            "filename": relative,
-            "display_name": display_name,
-            "datetime": parse_filename(display_name),
-        }
-        for relative, display_name in sorted(
-            recordings, key=lambda item: item[0], reverse=True
-        )
-    ]
+    search = request.args.get("search", "").lower().strip()
 
-    search = request.args.get("search", "").lower()
-
-    if search:
-        videos = [
-            video
-            for video in videos
-            if search in video["filename"].lower()
-            or search in video["datetime"].lower()
-        ]
+    # Ordena por caminho relativo (mais recente primeiro) e materializa
+    # apenas a página atual, evitando montar a lista completa de dicts.
+    ordered = sorted(recordings, key=lambda item: item[0], reverse=True)
 
     page = request.args.get("page", 1, type=int)
     per_page = 12
-    total_videos = len(videos)
-    total_pages = math.ceil(total_videos / per_page) if total_videos > 0 else 1
-    page = max(1, min(page, total_pages))
-
+    page = max(1, page)
     start = (page - 1) * per_page
     end = start + per_page
+
+    total_videos = 0
+    page_videos: list[dict[str, str]] = []
+    for relative, display_name in ordered:
+        dt = parse_filename(display_name)
+        if search:
+            haystack = f"{relative.lower()} {display_name.lower()} {dt.lower()}"
+            if search not in haystack:
+                continue
+        if start <= total_videos < end:
+            page_videos.append({
+                "filename": relative,
+                "display_name": display_name,
+                "datetime": dt,
+            })
+        total_videos += 1
+
+    total_pages = math.ceil(total_videos / per_page) if total_videos > 0 else 1
+    if page > total_pages:
+        page = total_pages
+        start = (page - 1) * per_page
+        end = start + per_page
+        page_videos = []
+        idx = 0
+        for relative, display_name in ordered:
+            dt = parse_filename(display_name)
+            if search:
+                haystack = f"{relative.lower()} {display_name.lower()} {dt.lower()}"
+                if search not in haystack:
+                    continue
+            if start <= idx < end:
+                page_videos.append({
+                    "filename": relative,
+                    "display_name": display_name,
+                    "datetime": dt,
+                })
+            idx += 1
 
     return render_template(
         "camera.html",
         folder_name=folder_name,
         friendly_folder=aliases.get(folder_name, folder_name),
-        videos=videos[start:end],
+        videos=page_videos,
         total_videos=total_videos,
         page=page,
         total_pages=total_pages,
@@ -3246,13 +3256,9 @@ def _proxy_live_viewer(subpath: str = "") -> Response:
 
     content_type = str(upstream.headers.get("Content-Type") or "").lower()
 
-    # Para os convidados, apenas esconde os controles de edição do viewer. A
-    # autorização real acontece no bloqueio de POST logo abaixo.
-    if (
-        request.method == "GET"
-        and content_type.startswith("text/html")
-        and not _is_admin()
-    ):
+    # Injeta CSRF para os POSTs do viewer funcionarem pelo proxy do Central,
+    # e esconde controles de edição para convidados (autorização real é server-side).
+    if request.method == "GET" and content_type.startswith("text/html"):
         try:
             body = upstream.read()
         finally:
@@ -3262,20 +3268,26 @@ def _proxy_live_viewer(subpath: str = "") -> Response:
                 pass
 
         text = body.decode("utf-8", errors="replace")
-        style = (
-            "<style>"
-            "#add-camera-btn,"
-            ".settings-gear,"
-            '[data-role="rename"],'
-            '[data-role="remove"],'
-            '[data-role="retry"]'
-            "{display:none !important;}"
-            "</style>"
+        token = get_csrf_token()
+        inject = (
+            f'<meta name="csrf-token" content="{token}">'
+            f'<script>window.__LYSEC_CSRF__={json.dumps(token)};</script>'
         )
+        if not _is_admin():
+            inject += (
+                "<style>"
+                "#add-camera-btn,#ai-settings-btn,"
+                ".settings-gear,"
+                '[data-role="rename"],'
+                '[data-role="remove"],'
+                '[data-role="retry"]'
+                "{display:none !important;}"
+                "</style>"
+            )
         if "</head>" in text:
-            text = text.replace("</head>", style + "</head>", 1)
+            text = text.replace("</head>", inject + "</head>", 1)
         else:
-            text = style + text
+            text = inject + text
 
         resp = Response(text, status=status, headers=passthrough)
         resp.headers.pop("Content-Length", None)
@@ -3638,14 +3650,6 @@ def _ensure_live_viewer() -> bool:
         )
         return False
 
-    python = _viewer_python()
-    if not python:
-        logger.warning(
-            "Não encontrei um interpretador Python para iniciar o Live Viewer. "
-            "Defina LIVE_VIEWER_PYTHON."
-        )
-        return False
-
     data_dir = _viewer_data_dir(viewer_dir)
     try:
         _ensure_viewer_data(viewer_dir, data_dir)
@@ -3655,7 +3659,17 @@ def _ensure_live_viewer() -> bool:
 
     # Em modo empacotado não dependemos de um Python instalado: o próprio
     # executável roda o viewer com --live-viewer.
-    runner = [sys.executable, "--live-viewer"] if FROZEN else [python, str(viewer_dir / "app.py")]
+    if FROZEN:
+        runner = [sys.executable, "--live-viewer"]
+    else:
+        python = _viewer_python()
+        if not python:
+            logger.warning(
+                "Não encontrei um interpretador Python para iniciar o Live Viewer. "
+                "Defina LIVE_VIEWER_PYTHON."
+            )
+            return False
+        runner = [python, str(viewer_dir / "app.py")]
     command = [
         *runner,
         "--config",

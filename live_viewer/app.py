@@ -295,6 +295,8 @@ class ViewerHandler(BaseHTTPRequestHandler):
                     "cameras": len(self.server.camera_specs),
                     "states": {s["id"]: s["state"] for s in self.server.manager.snapshot()},
                 })
+            if path == "/api/detection/config":
+                return self._get_detection_config()
             if path == "/api/detections":
                 return self._json(200, self.server.detection.status() if self.server.detection else {"enabled": False, "cameras": []})
             if path.startswith("/api/detections/"):
@@ -337,6 +339,8 @@ class ViewerHandler(BaseHTTPRequestHandler):
             return self._json(404, {"ok": False, "error": "rota não encontrada"})
         if path == "/api/cameras":
             return self._add_camera()
+        if path == "/api/detection/config":
+            return self._update_detection_config()
         parts = [p for p in path.split("/") if p]
         if len(parts) == 4 and parts[:2] == ["api", "cameras"] and parts[3] == "restart":
             cam_id = parts[2]
@@ -351,6 +355,83 @@ class ViewerHandler(BaseHTTPRequestHandler):
         if len(parts) == 4 and parts[:2] == ["api", "cameras"] and parts[3] == "remove":
             return self._remove_camera(parts[2])
         return self._json(404, {"ok": False, "error": "rota não encontrada"})
+
+    def _get_detection_config(self) -> None:
+        cfg = self.server.detection.config if self.server.detection else None
+        if cfg is None:
+            return self._json(200, {"ok": True, "config": {}})
+        return self._json(200, {
+            "ok": True,
+            "config": {
+                "crop_refresh_seconds": int(getattr(cfg, "crop_refresh_seconds", 20)),
+                "crop_queue_size": int(cfg.crop_queue_size),
+                "crop_faces": bool(getattr(cfg, "crop_faces", True)),
+                "max_width": int(cfg.max_width),
+                "face_confidence": float(cfg.face_confidence),
+                "fps": float(cfg.fps),
+            },
+        })
+
+    def _update_detection_config(self) -> None:
+        payload = self._read_json_body()
+        if payload is None:
+            return
+        if not isinstance(payload, dict):
+            return self._json(400, {"ok": False, "error": "Dados inválidos."})
+
+        config_path = getattr(self.server, "config_path", None)
+        if config_path is None:
+            return self._json(500, {"ok": False, "error": "Configuração indisponível."})
+
+        allowed = {
+            "crop_refresh_seconds": (5, 300, int),
+            "crop_queue_size": (2, 20, int),
+            "max_width": (320, 1920, int),
+            "face_confidence": (0.05, 0.99, float),
+            "fps": (0.2, 10.0, float),
+        }
+        updates = {}
+        for key, (min_v, max_v, caster) in allowed.items():
+            if key not in payload:
+                continue
+            raw = payload.get(key)
+            try:
+                value = caster(raw)
+            except (TypeError, ValueError):
+                return self._json(400, {"ok": False, "error": f"Valor inválido para {key}."})
+            if value < min_v or value > max_v:
+                return self._json(400, {"ok": False, "error": f"{key} deve ficar entre {min_v} e {max_v}."})
+            updates[key] = value
+
+        if "crop_faces" in payload:
+            updates["crop_faces"] = bool(payload.get("crop_faces"))
+
+        if not updates:
+            return self._json(400, {"ok": False, "error": "Nenhuma configuração válida informada."})
+
+        try:
+            raw = json.loads(config_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raw = {}
+            detection = raw.get("detection")
+            if not isinstance(detection, dict):
+                detection = {}
+            detection.update(updates)
+            raw["detection"] = detection
+            config_path.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        except (OSError, json.JSONDecodeError) as exc:
+            return self._json(500, {"ok": False, "error": f"Não foi possível salvar: {exc}"})
+
+        # Aplica ao vivo.
+        if self.server.detection is not None:
+            try:
+                from camera_manager import load_config
+                _server, _hls, new_det, _cameras = load_config(config_path)
+                self.server.detection.update_config(new_det)
+            except Exception as exc:  # noqa: BLE001
+                return self._json(200, {"ok": True, "saved": True, "applied": False, "warning": str(exc)})
+
+        return self._get_detection_config()
 
     def _request_hosts(self) -> set[str]:
         hosts: set[str] = set()

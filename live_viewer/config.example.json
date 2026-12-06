@@ -28,7 +28,9 @@
         "prefer_cuda": false,
         "face_model": "face_detection_yunet_2023mar.onnx",
         "face_confidence": 0.65,
-        "crop_queue_size": 6,
+        "crop_queue_size": 8,
+        "crop_refresh_seconds": 20,
+        "crop_faces": true,
         "crop_attempts": 8
     },
     "cameras": []

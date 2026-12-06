@@ -3,6 +3,11 @@
 
   const BASE_PATH = (document.documentElement.dataset.basePath || "").replace(/\/$/, "");
   const apiUrl = (path) => `${BASE_PATH}${path.startsWith("/") ? path : "/" + path}`;
+  const csrfToken = () => (window.__LYSEC_CSRF__ || document.querySelector('meta[name="csrf-token"]')?.content || "").trim();
+  const withCsrf = (headers = {}) => {
+    const token = csrfToken();
+    return token ? { ...headers, "X-CSRF-Token": token } : { ...headers };
+  };
 
   const dialog = document.getElementById("add-camera-dialog");
   const form = document.getElementById("add-camera-form");
@@ -129,7 +134,7 @@
     try {
       const response = await fetch(apiUrl("/api/cameras"), {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: withCsrf({ "Content-Type": "application/json" }),
         body: JSON.stringify(payload),
       });
       const result = await response.json().catch(() => ({}));
@@ -216,7 +221,7 @@
           apiUrl(`/api/cameras/${encodeURIComponent(editingId)}/rename`),
           {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: withCsrf({ "Content-Type": "application/json" }),
             body: JSON.stringify({ name }),
           }
         );
@@ -301,7 +306,7 @@
       try {
         const response = await fetch(
           apiUrl(`/api/cameras/${encodeURIComponent(removingId)}/remove`),
-          { method: "POST" }
+          { method: "POST", headers: withCsrf() }
         );
         const result = await response.json().catch(() => ({}));
         if (!response.ok || !result.ok) {
@@ -468,7 +473,7 @@
           apiUrl(`/api/cameras/${encodeURIComponent(settingsId)}/update`),
           {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: withCsrf({ "Content-Type": "application/json" }),
             body: JSON.stringify(payload),
           }
         );
@@ -484,6 +489,97 @@
       } finally {
         settingsSubmit.disabled = false;
         settingsSubmit.textContent = "Salvar configurações";
+      }
+    });
+  }
+
+  // ----------------------------------------------------------------- ajustes da IA
+  const aiBtn = document.getElementById("ai-settings-btn");
+  const aiDialog = document.getElementById("ai-settings-dialog");
+  const aiForm = document.getElementById("ai-settings-form");
+  const aiError = document.getElementById("ai-settings-error");
+  const aiSubmit = document.getElementById("ai-settings-submit");
+
+  if (aiBtn && aiDialog && aiForm && aiSubmit) {
+    function showAiError(message) {
+      if (!aiError) return;
+      aiError.textContent = message;
+      aiError.hidden = false;
+    }
+    function clearAiError() {
+      if (!aiError) return;
+      aiError.textContent = "";
+      aiError.hidden = true;
+    }
+    function closeAi() {
+      clearAiError();
+      if (typeof aiDialog.close === "function" && aiDialog.open) aiDialog.close();
+      else aiDialog.removeAttribute("open");
+    }
+    function setVal(name, value) {
+      const field = aiForm.elements[name];
+      if (field && value !== undefined && value !== null) field.value = String(value);
+    }
+
+    aiBtn.addEventListener("click", async () => {
+      clearAiError();
+      aiSubmit.disabled = true;
+      try {
+        const resp = await fetch(apiUrl("/api/detection/config"), { cache: "no-store" });
+        const data = await resp.json().catch(() => ({}));
+        const cfg = (data && data.config) || {};
+        setVal("crop_refresh_seconds", cfg.crop_refresh_seconds ?? 20);
+        setVal("crop_queue_size", cfg.crop_queue_size ?? 8);
+        setVal("max_width", cfg.max_width ?? 960);
+        setVal("face_confidence", cfg.face_confidence ?? 0.65);
+        const cropFaces = aiForm.elements["crop_faces"];
+        if (cropFaces) cropFaces.checked = cfg.crop_faces !== false;
+      } catch (_) {
+        // abre mesmo assim com defaults
+      } finally {
+        aiSubmit.disabled = false;
+      }
+      if (typeof aiDialog.showModal === "function") aiDialog.showModal();
+      else aiDialog.setAttribute("open", "");
+    });
+
+    aiDialog.querySelectorAll("[data-ai-close]").forEach((btn) => {
+      btn.addEventListener("click", closeAi);
+    });
+    aiDialog.addEventListener("click", (event) => {
+      if (event.target === aiDialog) closeAi();
+    });
+
+    aiForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      clearAiError();
+      const data = new FormData(aiForm);
+      const payload = {
+        crop_refresh_seconds: Number(data.get("crop_refresh_seconds")),
+        crop_queue_size: Number(data.get("crop_queue_size")),
+        max_width: Number(data.get("max_width")),
+        face_confidence: Number(data.get("face_confidence")),
+        crop_faces: !!aiForm.elements["crop_faces"]?.checked,
+      };
+      aiSubmit.disabled = true;
+      aiSubmit.textContent = "Salvando…";
+      try {
+        const resp = await fetch(apiUrl("/api/detection/config"), {
+          method: "POST",
+          headers: withCsrf({ "Content-Type": "application/json" }),
+          body: JSON.stringify(payload),
+        });
+        const result = await resp.json().catch(() => ({}));
+        if (!resp.ok || !result.ok) {
+          showAiError(result.error || `Não foi possível salvar (HTTP ${resp.status}).`);
+          return;
+        }
+        closeAi();
+      } catch (_) {
+        showAiError("Não foi possível contatar o servidor do visualizador.");
+      } finally {
+        aiSubmit.disabled = false;
+        aiSubmit.textContent = "Salvar ajustes";
       }
     });
   }

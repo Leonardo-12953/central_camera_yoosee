@@ -51,15 +51,20 @@ class DetectionConfig:
     event_retention_days: int = 7
     snapshot: bool = True
     prefer_cuda: bool = False
-    # Recortes laterais: rosto (YuNet) e placa (heurística dentro do veículo).
+    # Recortes laterais: rostos detectados (YuNet).
     face_model: str = "face_detection_yunet_2023mar.onnx"
     face_model_url: str = (
         "https://github.com/opencv/opencv_zoo/raw/main/models/"
         "face_detection_yunet/face_detection_yunet_2023mar.onnx"
     )
     face_confidence: float = 0.65
-    crop_queue_size: int = 6
+    crop_queue_size: int = 8
     crop_attempts: int = 8
+    # Intervalo mínimo para recapturar o mesmo rosto (segundos). Mantém a fila
+    # girando em vez de ficar estática quando as mesmas pessoas permanecem.
+    crop_refresh_seconds: int = 20
+    # Permite desligar os recortes de rosto (LGPD/privacidade).
+    crop_faces: bool = True
 
 
 @dataclass(frozen=True)
@@ -202,11 +207,15 @@ def _detection_config(raw) -> DetectionConfig:
             value.get("face_confidence"), 0.65, "detection.face_confidence", 0.05, 0.99
         ),
         crop_queue_size=_positive_int(
-            value.get("crop_queue_size"), 6, "detection.crop_queue_size"
+            value.get("crop_queue_size"), 8, "detection.crop_queue_size"
         ),
         crop_attempts=_positive_int(
             value.get("crop_attempts"), 8, "detection.crop_attempts"
         ),
+        crop_refresh_seconds=_positive_int(
+            value.get("crop_refresh_seconds"), 20, "detection.crop_refresh_seconds"
+        ),
+        crop_faces=_as_bool(value.get("crop_faces"), True, "detection.crop_faces"),
     )
 
 

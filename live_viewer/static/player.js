@@ -160,14 +160,15 @@
     );
   }
 
-  function makeThumb(card, item, kind) {
+  function makeThumb(card, item) {
     const thumb = document.createElement("div");
-    thumb.className = `crop-thumb ${kind}`;
+    thumb.className = "crop-thumb face";
     const img = document.createElement("img");
     img.src = cropUrl(card, item);
-    img.alt = kind === "face" ? "Rosto detectado" : "Placa detectada";
+    img.alt = "Rosto detectado";
     img.title = fmtClock(item.timestamp) || "";
     img.loading = "lazy";
+    img.decoding = "async";
     thumb.appendChild(img);
     return thumb;
   }
@@ -196,23 +197,16 @@
 
   function renderCrops(card, state) {
     const faces = Array.isArray(state && state.faces) ? state.faces : [];
-    const plates = Array.isArray(state && state.plates) ? state.plates : [];
-    const signature = `${faces.map((item) => item.file).join("|")}#${plates
-      .map((item) => item.file)
-      .join("|")}`;
+    const signature = faces.map((item) => item.file).join("|");
     if (card.dataset.cropSignature === signature) {
       fitRail(q(card, "face-items"));
-      fitRail(q(card, "plate-items"));
       return;
     }
     card.dataset.cropSignature = signature;
     const faceItems = q(card, "face-items");
-    const plateItems = q(card, "plate-items");
-    if (!faceItems || !plateItems) return;
-    faceItems.replaceChildren(...faces.map((item) => makeThumb(card, item, "face")));
-    plateItems.replaceChildren(...plates.map((item) => makeThumb(card, item, "plate")));
+    if (!faceItems) return;
+    faceItems.replaceChildren(...faces.map((item) => makeThumb(card, item)));
     fitRail(faceItems);
-    fitRail(plateItems);
   }
 
   async function pollDetections() {
@@ -771,7 +765,6 @@
   window.addEventListener("resize", () => {
     for (const card of cards) {
       fitRail(q(card, "face-items"));
-      fitRail(q(card, "plate-items"));
     }
   });
 })();

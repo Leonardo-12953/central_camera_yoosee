@@ -40,6 +40,18 @@ for folder in ("bin", "vendor/ffmpeg", "ffmpeg"):
 
 hiddenimports = collect_submodules("waitress")
 
+# IA/detecção (opencv + numpy + onnxruntime): inclui quando disponível no
+# ambiente de build; se ausente, o executável sobe sem detecção (fallback seguro).
+for _pkg in ("cv2", "numpy", "onnxruntime"):
+    try:
+        __import__(_pkg)
+    except Exception:
+        continue
+    try:
+        hiddenimports += collect_submodules(_pkg)
+    except Exception:
+        hiddenimports.append(_pkg)
+
 a = Analysis(
     [str(project_dir / "app.py")],
     pathex=[str(project_dir)],

@@ -101,7 +101,9 @@ Se nao abrir em outro aparelho, libere a porta 5000 no firewall do
 Windows (rede privada) ou do roteador.
 
 SEGURANCA: use uma senha longa e exclusiva, mantenha o programa apenas
-na rede local/privada e NAO exponha a porta na internet.
+na rede local/privada (ou rede isolada para câmeras/NVR) e NAO exponha a
+porta na internet. O acesso local usa HTTP (sem HTTPS); para acesso externo,
+use um proxy com HTTPS (ex.: Caddy/Nginx).
 
 
 ALTERAR OU RECUPERAR A SENHA

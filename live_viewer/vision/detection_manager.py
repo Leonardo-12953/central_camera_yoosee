@@ -27,14 +27,13 @@ from pathlib import Path
 
 from camera_manager import DetectionConfig, CameraSpec
 from vision.coco import label as class_label
-from vision.crops import FaceCropper, crop_with_padding, find_plate, resize_keep_aspect
+from vision.crops import FaceCropper, crop_with_padding, resize_keep_aspect
 from vision.yolov9_onnx import YOLOv9Detector
 
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 TRACK_ID_RE = re.compile(r"_(\d+)$")
 PERSON_CLASS_ID = 0
-# Usados só internamente para tentar capturar placas; nunca aparecem no player.
-VEHICLE_CLASS_IDS = (2, 3, 5, 7)  # car, motorcycle, bus, truck
+# Classes de veículo não são usadas no player (recorte de placa removido).
 FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
 FFPROBE = shutil.which("ffprobe") or "ffprobe"
 
@@ -49,7 +48,6 @@ class CameraDetectionState:
     frame_height: int = 0
     detections: list[dict] = field(default_factory=list)
     faces: list[dict] = field(default_factory=list)
-    plates: list[dict] = field(default_factory=list)
     updated_at: float | None = None
     events: int = 0
 
@@ -64,7 +62,6 @@ class CameraDetectionState:
             "detections": list(self.detections),
             "detection_count": len(self.detections),
             "faces": list(self.faces),
-            "plates": list(self.plates),
             "events": self.events,
             "updated_at": _iso(self.updated_at),
         }
@@ -228,11 +225,9 @@ class DetectionManager:
 
         queue_size = max(1, int(self.config.crop_queue_size))
         self._faces: dict[str, deque] = defaultdict(lambda: deque(maxlen=queue_size))
-        self._plates: dict[str, deque] = defaultdict(lambda: deque(maxlen=queue_size))
-        self._seen_faces: dict[str, set[int]] = defaultdict(set)
-        self._seen_plates: dict[str, set[int]] = defaultdict(set)
+        # Último timestamp de captura por track_id (permite recapturar depois).
+        self._face_last_capture: dict[str, dict[int, float]] = defaultdict(dict)
         self._face_attempts: dict[str, dict[int, int]] = defaultdict(dict)
-        self._plate_attempts: dict[str, dict[int, int]] = defaultdict(dict)
         self._crop_lock = threading.RLock()
         self._face_cropper: FaceCropper | None = None
         self._face_cropper_error = ""
@@ -254,7 +249,6 @@ class DetectionManager:
             with self._events_lock:
                 self._states[spec.id].events = len(self._memory_events.get(spec.id, ()))
                 self._states[spec.id].faces = list(self._faces.get(spec.id, ()))
-                self._states[spec.id].plates = list(self._plates.get(spec.id, ()))
 
     # ------------------------------------------------------------------ API
     def add_camera(self, spec: CameraSpec) -> None:
@@ -287,7 +281,6 @@ class DetectionManager:
             state.events = count
             with self._events_lock:
                 state.faces = list(self._faces.get(spec.id, ()))
-                state.plates = list(self._plates.get(spec.id, ()))
             if not enabled:
                 state.status = "disabled"
                 state.message = "Detecção desativada"
@@ -337,11 +330,8 @@ class DetectionManager:
             self._seen_tracks.pop(camera_id, None)
             self._last_event.pop(camera_id, None)
             self._faces.pop(camera_id, None)
-            self._plates.pop(camera_id, None)
-            self._seen_faces.pop(camera_id, None)
-            self._seen_plates.pop(camera_id, None)
+            self._face_last_capture.pop(camera_id, None)
             self._face_attempts.pop(camera_id, None)
-            self._plate_attempts.pop(camera_id, None)
         shutil.rmtree(self.events_dir / camera_id, ignore_errors=True)
         if known:
             self.logger.info("[visão] câmera %s removida da detecção", camera_id)
@@ -382,9 +372,8 @@ class DetectionManager:
                     input_size=self.config.input_size,
                     confidence=self.config.confidence,
                     iou=self.config.iou,
-                    # Pessoas aparecem no player; veículos são detectados só
-                    # para tentar recortar a placa.
-                    classes=set(self.config.classes) | set(VEHICLE_CLASS_IDS) | {PERSON_CLASS_ID},
+                    # Pessoas aparecem no player.
+                    classes=set(self.config.classes) | {PERSON_CLASS_ID},
                     prefer_cuda=self.config.prefer_cuda,
                     model_url=self.config.model_url,
                     logger=self.logger,
@@ -554,6 +543,20 @@ class DetectionManager:
             )
         return removed
 
+    def update_config(self, config: DetectionConfig) -> None:
+        old = self.config
+        self.config = config
+        # Recria filas se o tamanho mudou (preserva os itens mais recentes).
+        if int(config.crop_queue_size) != int(old.crop_queue_size):
+            new_size = max(1, int(config.crop_queue_size))
+            with self._events_lock:
+                for cam_id, queue in list(self._faces.items()):
+                    items = list(queue)[-new_size:]
+                    self._faces[cam_id] = deque(items, maxlen=new_size)
+            with self._state_lock:
+                for cam_id, state in self._states.items():
+                    state.faces = list(self._faces.get(cam_id, ()))
+
     def status(self) -> dict:
         with self._state_lock:
             cameras = [state.as_dict() for state in self._states.values()]
@@ -565,6 +568,10 @@ class DetectionManager:
             "face_model_error": self._face_cropper_error or None,
             "classes": list(self.config.classes),
             "crop_queue_size": int(self.config.crop_queue_size),
+            "crop_refresh_seconds": int(getattr(self.config, "crop_refresh_seconds", 20)),
+            "crop_faces": bool(getattr(self.config, "crop_faces", True)),
+            "max_width": int(self.config.max_width),
+            "face_confidence": float(self.config.face_confidence),
             "fps": self.config.fps,
             "events": total_events,
             "cameras": cameras,
@@ -624,40 +631,38 @@ class DetectionManager:
             pass
 
     def _load_recent_crops(self, camera_id: str) -> None:
-        """Restaura as filas de rostos/placas depois de um restart."""
+        """Restaura a fila de rostos depois de um restart."""
         event_dir = self.events_dir / camera_id
         if not event_dir.is_dir():
             return
         size = max(1, int(self.config.crop_queue_size))
         try:
-            for key, prefix in (("faces", "face_"), ("plates", "plate_")):
-                queue = self._faces[camera_id] if key == "faces" else self._plates[camera_id]
-                files = sorted(
-                    event_dir.glob(prefix + "*.jpg"),
-                    key=lambda path: path.stat().st_mtime,
-                )[-size:]
-                for path in files:
-                    queue.append({
-                        "id": path.stem,
-                        "file": path.name,
-                        "track_id": _track_id_from_name(path.name),
-                        "timestamp": _iso(path.stat().st_mtime),
-                    })
+            queue = self._faces[camera_id]
+            files = sorted(
+                event_dir.glob("face_*.jpg"),
+                key=lambda path: path.stat().st_mtime,
+            )[-size:]
+            for path in files:
+                queue.append({
+                    "id": path.stem,
+                    "file": path.name,
+                    "track_id": _track_id_from_name(path.name),
+                    "timestamp": _iso(path.stat().st_mtime),
+                })
         except OSError:
             pass
 
-    def _push_crop(self, cam_id: str, kind: str, prefix: str, image,
-                   track_id: int, now: float) -> bool:
-        """Salva o recorte e mantém a fila com tamanho máximo configurado."""
+    def _push_crop(self, cam_id: str, image, track_id: int, now: float) -> bool:
+        """Salva o recorte de rosto e mantém a fila com tamanho máximo."""
         import cv2
 
         event_dir = self.events_dir / cam_id
         try:
             event_dir.mkdir(parents=True, exist_ok=True)
             stamp = datetime.fromtimestamp(now).strftime("%Y%m%d_%H%M%S_%f")[:-3]
-            filename = f"{prefix}_{stamp}_{int(track_id)}.jpg"
+            filename = f"face_{stamp}_{int(track_id)}.jpg"
             saved = cv2.imwrite(
-                str(event_dir / filename), image, [cv2.IMWRITE_JPEG_QUALITY, 88]
+                str(event_dir / filename), image, [cv2.IMWRITE_JPEG_QUALITY, 94]
             )
             if not saved:
                 raise RuntimeError("cv2.imwrite retornou falso")
@@ -672,7 +677,11 @@ class DetectionManager:
             "timestamp": _iso(now),
         }
         with self._events_lock:
-            queue = self._faces[cam_id] if kind == "faces" else self._plates[cam_id]
+            queue = self._faces[cam_id]
+            # Se o mesmo track já está na fila, substitui para não duplicar.
+            existing = [item for item in list(queue) if int(item.get("track_id", -1)) != int(track_id)]
+            queue.clear()
+            queue.extend(existing)
             while len(queue) >= queue.maxlen:
                 old = queue.popleft()
                 try:
@@ -683,10 +692,7 @@ class DetectionManager:
             with self._state_lock:
                 state = self._states.get(cam_id)
                 if state is not None:
-                    if kind == "faces":
-                        state.faces = list(queue)
-                    else:
-                        state.plates = list(queue)
+                    state.faces = list(queue)
         return True
 
     def _set_state(self, cam_id: str, **changes) -> None:
@@ -805,57 +811,56 @@ class DetectionManager:
                     best = face
         return best
 
-    def _capture_crops(self, spec: CameraSpec, frame, people: list[dict],
-                       vehicles: list[dict], now: float) -> None:
-        """Alimenta as filas laterais sem mexer no overlay do player."""
+    def _capture_crops(self, spec: CameraSpec, frame, people: list[dict], now: float) -> None:
+        """Captura rostos para a fila lateral sem mexer no overlay do player."""
         cam_id = spec.id
         max_attempts = max(1, int(self.config.crop_attempts))
+        refresh_seconds = max(5, int(getattr(self.config, "crop_refresh_seconds", 20)))
 
-        if people:
-            with self._crop_lock:
-                cropper = self._face_cropper
-            if cropper is not None:
-                faces = cropper.detect(frame)
-                attempts = self._face_attempts[cam_id]
-                for item in people:
-                    track_id = int(item["track_id"])
-                    if track_id in self._seen_faces[cam_id]:
-                        continue
-                    if attempts.get(track_id, 0) >= max_attempts:
-                        continue
-                    attempts[track_id] = attempts.get(track_id, 0) + 1
-                    box = (item["x"], item["y"], item["w"], item["h"])
-                    face = self._face_in_box(faces, box)
-                    if face is None:
-                        continue
-                    crop = crop_with_padding(frame, face, 0.35, 0.45)
-                    crop = resize_keep_aspect(crop, (160, 200))
-                    if crop is not None and self._push_crop(
-                            cam_id, "faces", "face", crop, track_id, now):
-                        self._seen_faces[cam_id].add(track_id)
-                if len(attempts) > 1000:
-                    attempts.clear()
-                if len(self._seen_faces[cam_id]) > 1000:
-                    self._seen_faces[cam_id].clear()
+        if not bool(getattr(self.config, "crop_faces", True)):
+            return
+        if not people:
+            return
 
-        if vehicles:
-            attempts = self._plate_attempts[cam_id]
-            for item in vehicles:
-                track_id = int(item["track_id"])
-                if track_id in self._seen_plates[cam_id]:
-                    continue
-                if attempts.get(track_id, 0) >= max_attempts:
-                    continue
-                attempts[track_id] = attempts.get(track_id, 0) + 1
-                box = (item["x"], item["y"], item["w"], item["h"])
-                plate = find_plate(frame, box)
-                if plate is not None and self._push_crop(
-                        cam_id, "plates", "plate", plate, track_id, now):
-                    self._seen_plates[cam_id].add(track_id)
-            if len(attempts) > 1000:
-                attempts.clear()
-            if len(self._seen_plates[cam_id]) > 1000:
-                self._seen_plates[cam_id].clear()
+        with self._crop_lock:
+            cropper = self._face_cropper
+        if cropper is None:
+            return
+
+        faces = cropper.detect(frame)
+        attempts = self._face_attempts[cam_id]
+        last_capture = self._face_last_capture[cam_id]
+        for item in people:
+            track_id = int(item["track_id"])
+            last = float(last_capture.get(track_id, 0.0))
+            if now - last < refresh_seconds:
+                continue
+            if attempts.get(track_id, 0) >= max_attempts and last <= 0:
+                continue
+            attempts[track_id] = attempts.get(track_id, 0) + 1
+            box = (item["x"], item["y"], item["w"], item["h"])
+            face = self._face_in_box(faces, box)
+            if face is None:
+                continue
+            # Recorte maior e com mais contexto para ficar nítido na UI.
+            crop = crop_with_padding(frame, face, 0.55, 0.70)
+            crop = resize_keep_aspect(crop, (320, 400))
+            if crop is None:
+                continue
+            if self._push_crop(cam_id, crop, track_id, now):
+                last_capture[track_id] = now
+                attempts.pop(track_id, None)
+
+        # Limpa IDs antigos para não crescer sem limite.
+        stale_before = now - max(refresh_seconds * 10, 300)
+        for tid, ts in list(last_capture.items()):
+            if ts < stale_before:
+                last_capture.pop(tid, None)
+                attempts.pop(tid, None)
+        if len(attempts) > 1000:
+            attempts.clear()
+        if len(last_capture) > 1000:
+            last_capture.clear()
 
     def _process_frame(self, spec: CameraSpec, frame, tracker, width: int,
                        height: int, stop: threading.Event) -> None:
@@ -867,10 +872,8 @@ class DetectionManager:
         tracks = tracker.update(preds, self.config.confidence)
         items = self._track_items(tracks, width, height)
 
-        # O player mostra só pessoas. Veículos continuam sendo rastreados
-        # internamente apenas para a tentativa de captura da placa.
+        # O player mostra só pessoas.
         people = [item for item in items if item["class_id"] == PERSON_CLASS_ID]
-        vehicles = [item for item in items if item["class_id"] in VEHICLE_CLASS_IDS]
         public = [
             {key: value for key, value in item.items() if key != "confidence"}
             for item in people[:50]
@@ -880,7 +883,7 @@ class DetectionManager:
             cam_id, detections=public, updated_at=now,
             status="running", message="Analisando frames",
         )
-        self._capture_crops(spec, frame, people, vehicles, now)
+        self._capture_crops(spec, frame, people, now)
 
         if not self.config.snapshot:
             return
