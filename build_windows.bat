@@ -33,6 +33,14 @@ if errorlevel 1 goto :error
 python -m PyInstaller --noconfirm --clean central_cameras.spec
 if errorlevel 1 goto :error
 
+rem yt-dlp e obrigatorio (cameras publicas/YouTube). Falha o build se ausente.
+if not exist "dist\CentralCameras\_internal\yt_dlp" (
+    echo ERRO: yt-dlp nao foi empacotado em dist\CentralCameras\_internal\yt_dlp.
+    echo       Cameras publicas/YouTube ficarao quebradas. Verifique o .spec/deps.
+    goto :error
+)
+echo yt-dlp empacotado: OK.
+
 if exist dist\CentralCameras-windows rmdir /s /q dist\CentralCameras-windows
 if exist dist\CentralCameras-windows.zip del /q dist\CentralCameras-windows.zip
 

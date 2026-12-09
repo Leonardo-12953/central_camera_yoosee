@@ -149,6 +149,23 @@ class ConfigParseTests(unittest.TestCase):
             central.parse_float_range("200", "x", 0, 100, 1)
 
 
+class PackagingRegressionTests(unittest.TestCase):
+    def test_ytdlp_is_importable(self) -> None:
+        # yt-dlp e obrigatorio para cameras publicas/YouTube no pacote Windows.
+        import yt_dlp  # noqa: F401
+
+        self.assertTrue(hasattr(yt_dlp, "version"))
+
+    def test_spec_requires_ytdlp_collection(self) -> None:
+        spec = (PROJECT / "central_cameras.spec").read_text(encoding="utf-8", errors="ignore")
+        self.assertIn('collect_all("yt_dlp")', spec)
+        self.assertIn("yt-dlp nao encontrado no ambiente de build", spec.lower())
+        windows_build = (PROJECT / "build_windows.bat").read_text(encoding="utf-8", errors="ignore")
+        self.assertIn("_internal\\yt_dlp", windows_build)
+        linux_build = (PROJECT / "build_linux.sh").read_text(encoding="utf-8", errors="ignore")
+        self.assertIn("_internal/yt_dlp", linux_build)
+
+
 class ViewerConfigTests(unittest.TestCase):
     def test_empty_camera_list_is_valid(self) -> None:
         import json

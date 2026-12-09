@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_all, collect_submodules
 
 import os
 
@@ -51,6 +51,22 @@ for _pkg in ("cv2", "numpy", "onnxruntime"):
         hiddenimports += collect_submodules(_pkg)
     except Exception:
         hiddenimports.append(_pkg)
+
+# yt-dlp e OBRIGATORIO no pacote (cameras publicas/YouTube). Usa collect_all
+# para levar submodulos, datas e binarios (extractors dinamicos). Falha o build
+# se nao estiver instalado: nunca gerar pacote silenciosamente quebrado.
+try:
+    _yt_datas, _yt_binaries, _yt_hidden = collect_all("yt_dlp")
+except Exception as exc:
+    raise SystemExit(
+        "ERRO: yt-dlp nao encontrado no ambiente de build. "
+        "Instale as dependencias (pip install -r requirements-build.txt) "
+        f"antes de compilar. Detalhe: {exc}"
+    ) from exc
+datas += _yt_datas
+binaries += _yt_binaries
+hiddenimports += _yt_hidden
+
 
 a = Analysis(
     [str(project_dir / "app.py")],
