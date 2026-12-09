@@ -24,6 +24,11 @@ Se aparecer "O Windows protegeu o computador":
    clique em "Mais informacoes" e depois em "Executar assim mesmo".
 Isso e normal em programas sem assinatura digital paga.
 
+Iniciar junto com o Windows (opcional):
+   scripts\windows\instalar_autostart.bat
+   scripts\windows\remover_autostart.bat
+   scripts\windows\verificar_requisitos.bat
+
 
 LINUX
 -----
@@ -39,7 +44,7 @@ LINUX
 
 PRIMEIRO ACESSO
 ---------------
-Na primeira vez, o navegador mostra a tela "Criar acesso":
+Na primeira vez, o navegador mostra a tela "Criar acesso do administrador":
 
 1. Escolha um usuario (pode deixar "admin").
 2. Crie uma senha com pelo menos 8 caracteres.
@@ -54,6 +59,34 @@ salvam os videos. Escolha os dias de retencao e salve.
 O login e OBRIGATORIO. A senha fica protegida por hash no arquivo
 auth.json, nunca em texto puro.
 
+ADICIONAR CONVIDADOS
+--------------------
+Somente o administrador cria contas e troca senhas:
+
+1. Entre com a conta de administrador.
+2. Clique em "Usuarios" no menu.
+3. Informe usuario e senha do convidado e clique em "Adicionar conta".
+
+Os convidados podem ver as gravacoes, assistir ao vivo e baixar videos.
+Eles NAO podem alterar configuracoes, renomear cameras, trocar senhas
+nem gerenciar outras contas. Para trocar a senha de um convidado, use
+"Usuarios" > "Definir nova senha".
+
+
+CAMERAS AO VIVO (RTSP)
+----------------------
+A aba "Ao vivo" precisa do FFmpeg. O programa procura em:
+   1. LYSEC_FFMPEG (arquivo .env)
+   2. bin\ffmpeg.exe ao lado do programa
+   3. o ffmpeg instalado no PATH do Windows
+O proprio executavel ja roda o visualizador; nao e preciso instalar Python.
+Se o video nao abrir, rode scripts\windows\verificar_requisitos.bat e
+veja o log em live_viewer_data\logs\central_sidecar.log.
+
+As cameras podem ser cadastradas pela propria tela "Ao vivo". Por
+seguranca, a senha nao volta para o navegador: deixe o campo em branco
+para manter a senha salva.
+
 
 ACESSAR PELO CELULAR OU OUTRO COMPUTADOR
 ----------------------------------------
@@ -67,12 +100,20 @@ Wi-Fi ou mesmo roteador). O login sera pedido normalmente.
 Se nao abrir em outro aparelho, libere a porta 5000 no firewall do
 Windows (rede privada) ou do roteador.
 
+SEGURANCA: use uma senha longa e exclusiva, mantenha o programa apenas
+na rede local/privada (ou rede isolada para câmeras/NVR) e NAO exponha a
+porta na internet. O acesso local usa HTTP (sem HTTPS); para acesso externo,
+use um proxy com HTTPS (ex.: Caddy/Nginx).
+
 
 ALTERAR OU RECUPERAR A SENHA
 ----------------------------
-- Trocar a senha: entre no programa e clique em "Alterar senha".
-- Esqueceu a senha: na tela de login, no PROPRIO COMPUTADOR, clique
-  em "Esqueci a senha" e crie uma nova.
+- Trocar a senha do administrador: entre no programa e clique em
+  "Alterar senha".
+- Trocar a senha de um convidado: entre como administrador, clique em
+  "Usuarios" e use "Definir nova senha".
+- Esqueceu a senha do administrador: na tela de login, no PROPRIO
+  COMPUTADOR, clique em "Esqueci a senha" e crie uma nova.
 
 A recuperacao nao funciona por outro aparelho da rede, por seguranca.
 
@@ -88,11 +129,15 @@ config.json         Pasta das gravacoes, retencao e nomes das cameras.
 auth.json           Usuario e senha (senha protegida por hash).
 .secret_key         Chave interna de sessao.
 central_cameras.log Registro de funcionamento e erros.
+live_viewer_data\   Config, senhas, streams, logs e eventos do Ao vivo.
 
 Por padrao ficam na mesma pasta do executavel. Se a pasta nao permitir
 gravacao, o programa usa %APPDATA%\CentralCameras (Windows).
 
-BACKUP: copie config.json e auth.json para um lugar seguro.
+BACKUP: copie config.json, auth.json e live_viewer_data\config.json
+para um lugar seguro. Proteja live_viewer_data\secrets.json.
+Os eventos do Ao vivo sao apagados apos 7 dias por padrao
+(event_retention_days em live_viewer_data\config.json).
 
 
 PROBLEMAS COMUNS

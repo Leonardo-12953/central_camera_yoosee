@@ -22,6 +22,9 @@
       <button type="button" class="btn-add" id="add-camera-btn">
         <span aria-hidden="true">+</span> Adicionar câmera
       </button>
+      <button type="button" class="btn-add btn-secondary" id="ai-settings-btn" title="Ajustes da detecção de rostos">
+        Ajustes da IA
+      </button>
 {{BACK_LINK}}
       <div class="legend">
         <span class="badge live">ao vivo</span>
@@ -29,12 +32,65 @@
         <span class="badge offline">offline</span>
         <span class="badge error">erro</span>
       </div>
+      <div style="font-size:11px;color:#9ab;opacity:.9;max-width:220px;line-height:1.3;">Ambiente monitorado. Uso de imagens conforme LGPD/políticas internas.</div>
     </div>
   </header>
 
   <main class="cameras">
 {{CAMERA_CARDS}}
   </main>
+
+  <dialog id="ai-settings-dialog" class="camera-dialog" aria-labelledby="ai-settings-title">
+    <form id="ai-settings-form" novalidate>
+      <div class="dialog-head">
+        <div>
+          <h2 id="ai-settings-title">Ajustes da IA (rostos)</h2>
+          <p class="dialog-hint">Ajustes finos da detecção de rostos. As mudanças são salvas e aplicadas na hora.</p>
+        </div>
+        <button type="button" class="dialog-close" data-ai-close aria-label="Fechar">×</button>
+      </div>
+
+      <div class="form-grid">
+        <div class="form-field">
+          <label for="ai-refresh">Trocar foto do rosto a cada (segundos)</label>
+          <input id="ai-refresh" name="crop_refresh_seconds" type="number" min="5" max="300" step="1" value="20">
+          <span class="field-hint">Menor = fila anda mais rápido (ex.: 10–20s).</span>
+        </div>
+        <div class="form-field">
+          <label for="ai-queue">Quantidade de rostos na fila</label>
+          <input id="ai-queue" name="crop_queue_size" type="number" min="2" max="20" step="1" value="8">
+          <span class="field-hint">Quantas fotos ficam na lateral da câmera.</span>
+        </div>
+        <div class="form-field">
+          <label for="ai-max-width">Largura máxima da análise (px)</label>
+          <input id="ai-max-width" name="max_width" type="number" min="320" max="1920" step="10" value="960">
+          <span class="field-hint">Maior = mais nítido, mas usa mais CPU.</span>
+        </div>
+        <div class="form-field">
+          <label for="ai-face-conf">Confiança mínima do rosto</label>
+          <input id="ai-face-conf" name="face_confidence" type="number" min="0.05" max="0.99" step="0.05" value="0.65">
+          <span class="field-hint">Menor detecta mais rostos (pode errar mais).</span>
+        </div>
+        <div class="form-field form-field-inline">
+          <label class="checkbox-label" for="ai-crop-faces">
+            <input id="ai-crop-faces" name="crop_faces" type="checkbox" checked>
+            Mostrar recortes de rosto
+          </label>
+          <span class="field-hint">Desligue para não salvar/exibir recortes de rosto (privacidade/LGPD).</span>
+        </div>
+      </div>
+      <p class="dialog-hint" style="margin-top:10px;font-size:12px;opacity:.85;">
+        Aviso: ambiente monitorado por câmeras. O uso de imagens deve respeitar a LGPD e as políticas internas do local.
+      </p>
+
+      <p class="form-error" id="ai-settings-error" hidden></p>
+
+      <div class="dialog-actions">
+        <button type="button" class="ghost" data-ai-close>Cancelar</button>
+        <button type="submit" class="btn-add" id="ai-settings-submit">Salvar ajustes</button>
+      </div>
+    </form>
+  </dialog>
 
   <dialog id="add-camera-dialog" class="camera-dialog" aria-labelledby="add-camera-title">
     <form id="add-camera-form" novalidate>

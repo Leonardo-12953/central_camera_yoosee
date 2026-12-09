@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 import html
 import json
 import logging
@@ -16,6 +15,16 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+
+try:
+    import msvcrt
+except ImportError:  # POSIX
+    msvcrt = None
 
 from camera_manager import (
     CameraManager,
@@ -33,7 +42,35 @@ from camera_store import (
 from logging_utils import setup_logging
 from vision.detection_manager import DetectionManager
 
-BASE_DIR = Path(__file__).resolve().parent
+def _code_dir() -> Path:
+    """Diretório dos recursos empacotados (templates, static, ...)."""
+    if getattr(sys, "frozen", False):
+        meipass = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+        candidate = meipass / "live_viewer"
+        if candidate.is_dir():
+            return candidate
+        return meipass
+    return Path(__file__).resolve().parent
+
+
+def _default_data_dir(code_dir: Path) -> Path:
+    """Dados de execução (config, senhas, streams, logs, eventos).
+
+    Em desenvolvimento, mantém o comportamento antigo usando a própria pasta
+    do viewer. No executável empacotado, usa uma pasta gravável ao lado do .exe
+    para nunca escrever dentro do bundle (que pode ser somente leitura).
+    """
+    env = os.environ.get("LYSEC_VIEWER_DATA", "").strip()
+    if env:
+        return Path(env).expanduser().resolve()
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / "live_viewer_data"
+    return code_dir
+
+
+CODE_DIR = _code_dir()
+DATA_DIR = _default_data_dir(CODE_DIR)
+BASE_DIR = CODE_DIR
 LOGGER = logging.getLogger("viewer")
 
 
@@ -80,7 +117,7 @@ def _camera_card_template() -> str:
     """Markup do cartão, editável em templates/camera_card.html."""
     global _CARD_TEMPLATE_CACHE
     if _CARD_TEMPLATE_CACHE is None:
-        path = BASE_DIR / "templates" / "camera_card.html"
+        path = CODE_DIR / "templates" / "camera_card.html"
         _CARD_TEMPLATE_CACHE = path.read_text(encoding="utf-8")
     return _CARD_TEMPLATE_CACHE
 
@@ -258,6 +295,8 @@ class ViewerHandler(BaseHTTPRequestHandler):
                     "cameras": len(self.server.camera_specs),
                     "states": {s["id"]: s["state"] for s in self.server.manager.snapshot()},
                 })
+            if path == "/api/detection/config":
+                return self._get_detection_config()
             if path == "/api/detections":
                 return self._json(200, self.server.detection.status() if self.server.detection else {"enabled": False, "cameras": []})
             if path.startswith("/api/detections/"):
@@ -300,6 +339,8 @@ class ViewerHandler(BaseHTTPRequestHandler):
             return self._json(404, {"ok": False, "error": "rota não encontrada"})
         if path == "/api/cameras":
             return self._add_camera()
+        if path == "/api/detection/config":
+            return self._update_detection_config()
         parts = [p for p in path.split("/") if p]
         if len(parts) == 4 and parts[:2] == ["api", "cameras"] and parts[3] == "restart":
             cam_id = parts[2]
@@ -314,6 +355,83 @@ class ViewerHandler(BaseHTTPRequestHandler):
         if len(parts) == 4 and parts[:2] == ["api", "cameras"] and parts[3] == "remove":
             return self._remove_camera(parts[2])
         return self._json(404, {"ok": False, "error": "rota não encontrada"})
+
+    def _get_detection_config(self) -> None:
+        cfg = self.server.detection.config if self.server.detection else None
+        if cfg is None:
+            return self._json(200, {"ok": True, "config": {}})
+        return self._json(200, {
+            "ok": True,
+            "config": {
+                "crop_refresh_seconds": int(getattr(cfg, "crop_refresh_seconds", 20)),
+                "crop_queue_size": int(cfg.crop_queue_size),
+                "crop_faces": bool(getattr(cfg, "crop_faces", True)),
+                "max_width": int(cfg.max_width),
+                "face_confidence": float(cfg.face_confidence),
+                "fps": float(cfg.fps),
+            },
+        })
+
+    def _update_detection_config(self) -> None:
+        payload = self._read_json_body()
+        if payload is None:
+            return
+        if not isinstance(payload, dict):
+            return self._json(400, {"ok": False, "error": "Dados inválidos."})
+
+        config_path = getattr(self.server, "config_path", None)
+        if config_path is None:
+            return self._json(500, {"ok": False, "error": "Configuração indisponível."})
+
+        allowed = {
+            "crop_refresh_seconds": (5, 300, int),
+            "crop_queue_size": (2, 20, int),
+            "max_width": (320, 1920, int),
+            "face_confidence": (0.05, 0.99, float),
+            "fps": (0.2, 10.0, float),
+        }
+        updates = {}
+        for key, (min_v, max_v, caster) in allowed.items():
+            if key not in payload:
+                continue
+            raw = payload.get(key)
+            try:
+                value = caster(raw)
+            except (TypeError, ValueError):
+                return self._json(400, {"ok": False, "error": f"Valor inválido para {key}."})
+            if value < min_v or value > max_v:
+                return self._json(400, {"ok": False, "error": f"{key} deve ficar entre {min_v} e {max_v}."})
+            updates[key] = value
+
+        if "crop_faces" in payload:
+            updates["crop_faces"] = bool(payload.get("crop_faces"))
+
+        if not updates:
+            return self._json(400, {"ok": False, "error": "Nenhuma configuração válida informada."})
+
+        try:
+            raw = json.loads(config_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raw = {}
+            detection = raw.get("detection")
+            if not isinstance(detection, dict):
+                detection = {}
+            detection.update(updates)
+            raw["detection"] = detection
+            config_path.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        except (OSError, json.JSONDecodeError) as exc:
+            return self._json(500, {"ok": False, "error": f"Não foi possível salvar: {exc}"})
+
+        # Aplica ao vivo.
+        if self.server.detection is not None:
+            try:
+                from camera_manager import load_config
+                _server, _hls, new_det, _cameras = load_config(config_path)
+                self.server.detection.update_config(new_det)
+            except Exception as exc:  # noqa: BLE001
+                return self._json(200, {"ok": True, "saved": True, "applied": False, "warning": str(exc)})
+
+        return self._get_detection_config()
 
     def _request_hosts(self) -> set[str]:
         hosts: set[str] = set()
@@ -378,7 +496,10 @@ class ViewerHandler(BaseHTTPRequestHandler):
             "port": spec.port,
             "username": spec.username,
             "secret": spec.secret,
-            "password": self.server.secrets.get(spec.secret, ""),
+            # A senha nunca volta para o navegador. O dialog mostra apenas se
+            # existe uma senha salva; em branco no envio = manter a atual.
+            "password": "",
+            "has_password": bool(self.server.secrets.get(spec.secret, "")),
             "path": spec.path,
             "transport": spec.transport,
             "enabled": bool(spec.enabled),
@@ -583,9 +704,20 @@ class ViewerHandler(BaseHTTPRequestHandler):
 
     # -------------------------------------------------------------- handlers
     def _serve_index(self) -> None:
-        template = (BASE_DIR / "templates" / "index.html").read_text(encoding="utf-8")
+        template = (CODE_DIR / "templates" / "index.html").read_text(encoding="utf-8")
         base_path = self._render_prefix()
         cards = "\n".join(_camera_card(spec, base_path) for spec in self.server.camera_specs)
+        if not cards:
+            cards = (
+                '<section class="empty-state">'
+                "<h2>Nenhuma câmera cadastrada</h2>"
+                "<p>Clique em <strong>Adicionar câmera</strong> para cadastrar a "
+                "primeira câmera RTSP. Você também pode importar uma configuração "
+                "existente em <code>config.json</code>.</p>"
+                '<p class="empty-hint">Se a câmera já aparece aqui mas não conecta, '
+                "confira o IP, a senha e se o FFmpeg está instalado.</p>"
+                "</section>"
+            )
         body = template.replace("{{CAMERA_CARDS}}", cards)
         body = body.replace("{{BASE_PATH}}", html.escape(base_path, quote=True))
         body = body.replace("{{BACK_LINK}}", _back_link(self._forwarded_prefix()))
@@ -593,8 +725,8 @@ class ViewerHandler(BaseHTTPRequestHandler):
 
     def _serve_static(self, path: str) -> None:
         name = path[len("/static/"):]
-        target = (BASE_DIR / "static" / name).resolve()
-        static_root = (BASE_DIR / "static").resolve()
+        target = (CODE_DIR / "static" / name).resolve()
+        static_root = (CODE_DIR / "static").resolve()
         if static_root not in target.parents or not target.is_file():
             return self._not_found()
         content_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
@@ -627,7 +759,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
             return self._not_found()
         if filename != Path(filename).name:
             return self._not_found()
-        stream_root = (BASE_DIR / "streams" / cam_id).resolve()
+        stream_root = (DATA_DIR / "streams" / cam_id).resolve()
         target = (stream_root / filename).resolve()
         if stream_root not in target.parents or not target.is_file():
             return self._not_found()
@@ -699,31 +831,54 @@ class ViewerHandler(BaseHTTPRequestHandler):
 
 def acquire_single_instance_lock(path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
-    # "a+" não trunca: uma segunda instância não pode apagar o PID da primeira.
-    handle = path.open("a+", encoding="utf-8")
+    # "a+b" não trunca: uma segunda instância não pode apagar o PID da primeira.
+    handle = path.open("a+b")
+
+    if fcntl is not None:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.close()
+            return None
+        handle.seek(0)
+        handle.truncate()
+        handle.write(str(os.getpid()).encode("ascii"))
+        handle.flush()
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        return handle
+
+    # Windows: msvcrt trava um byte. Mantém o byte travado e grava o PID
+    # logo depois dele; o conteúdo é apenas informativo.
     try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+        handle.seek(0)
+        if handle.read(1) == b"":
+            handle.write(b" ")
+            handle.flush()
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
         handle.close()
         return None
-    handle.seek(0)
+    handle.seek(1)
     handle.truncate()
-    handle.write(str(os.getpid()))
+    handle.write(str(os.getpid()).encode("ascii"))
     handle.flush()
-    os.chmod(path, 0o600)
     return handle
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="LYSec Play | Live Viewer - RTSP -> HLS viewer")
-    parser.add_argument("--config", default=str(BASE_DIR / "config.json"))
-    parser.add_argument("--secrets", default=str(BASE_DIR / "secrets.json"))
+    parser.add_argument("--config", default=str(DATA_DIR / "config.json"))
+    parser.add_argument("--secrets", default=str(DATA_DIR / "secrets.json"))
     parser.add_argument("--log-level", default="INFO")
     parser.add_argument("--host", default=None)
     parser.add_argument("--port", type=int, default=None)
     args = parser.parse_args(argv)
 
-    logs_dir = BASE_DIR / "logs"
+    logs_dir = DATA_DIR / "logs"
     config_path = Path(args.config)
     secrets_path = Path(args.secrets)
 
@@ -742,14 +897,14 @@ def main(argv: list[str] | None = None) -> int:
 
     # O lock precisa vir ANTES de qualquer limpeza de PID: uma segunda
     # instância nunca deve tocar nos processos da instância que já está no ar.
-    lock_handle = acquire_single_instance_lock(BASE_DIR / "streams" / ".viewer.lock")
+    lock_handle = acquire_single_instance_lock(DATA_DIR / "streams" / ".viewer.lock")
     if lock_handle is None:
         print("já existe uma instância do LYSec Play | Live Viewer em execução.", file=sys.stderr)
         return 1
 
     try:
-        manager = CameraManager(cameras, secrets, hls_cfg, BASE_DIR, LOGGER, redact, server_cfg.base_path)
-        detection = DetectionManager(detection_cfg, cameras, BASE_DIR, LOGGER, server_cfg.base_path)
+        manager = CameraManager(cameras, secrets, hls_cfg, DATA_DIR, LOGGER, redact, server_cfg.base_path)
+        detection = DetectionManager(detection_cfg, cameras, DATA_DIR, LOGGER, server_cfg.base_path)
     except ConfigError as exc:
         print(f"erro de configuração: {exc}", file=sys.stderr)
         lock_handle.close()

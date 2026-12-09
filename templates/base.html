@@ -14,8 +14,11 @@
             <nav class="nav" aria-label="Menu principal">
                 <a href="{{ url_for('cameras') }}">Gravações</a>
                 {% if live_viewer_enabled %}<a href="{{ url_for('live_viewer_proxy') }}">Ao vivo</a>{% endif %}
+                {% if auth_is_admin %}
                 <a href="{{ url_for('config_page') }}">Configurações</a>
+                <a href="{{ url_for('users_page') }}">Usuários</a>
                 <a href="{{ url_for('change_password') }}">Alterar senha</a>
+                {% endif %}
                 <form action="{{ url_for('logout') }}" method="post">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                     <button type="submit" class="link-button">Sair</button>
@@ -38,7 +41,8 @@
 
     <footer class="footer">
         <div class="container">
-            LYSec Play{% if auth_user %} · conectado como {{ auth_user }}{% endif %}
+            LYSec Play v{{ app_version }}{% if auth_user %} · conectado como {{ auth_user }}{% if auth_role_label %} · {{ auth_role_label }}{% endif %}{% endif %}
+            <span style="display:block;margin-top:4px;font-size:12px;opacity:.8;">Ambiente monitorado. O uso de imagens/gravações deve seguir a LGPD e as políticas internas.</span>
         </div>
     </footer>
 

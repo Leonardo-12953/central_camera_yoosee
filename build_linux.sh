@@ -21,6 +21,15 @@ python -m pip install --upgrade pip
 python -m pip install -r requirements-build.txt
 python -m PyInstaller --noconfirm --clean central_cameras.spec
 
+# yt-dlp e obrigatorio (cameras publicas/YouTube). Falha o build se ausente.
+if [ ! -d "dist/CentralCameras/_internal/yt_dlp" ]; then
+    echo "ERRO: yt-dlp nao foi empacotado em dist/CentralCameras/_internal/yt_dlp." >&2
+    echo "      Cameras publicas/YouTube ficarao quebradas. Verifique o .spec/deps." >&2
+    exit 1
+fi
+echo "yt-dlp empacotado: OK."
+
+
 PACKAGE_DIR="dist/CentralCameras-linux"
 rm -rf "$PACKAGE_DIR"
 mkdir -p "$PACKAGE_DIR"

@@ -1,0 +1,152 @@
+{% extends "base.html" %}
+
+{% block title %}Usuários · LYSec Play{% endblock %}
+
+{% block content %}
+<div class="page-head">
+    <div>
+        <h1>Usuários</h1>
+        <p class="subtitle">
+            Administre as contas que podem entrar no sistema. Só o
+            administrador pode alterar configurações ou senhas.
+        </p>
+    </div>
+    <a href="{{ url_for('cameras') }}" class="btn">Voltar para as câmeras</a>
+</div>
+
+<div class="card section">
+    <h2>Adicionar convidado</h2>
+    <p class="subtitle">
+        A nova conta entra apenas para ver e baixar gravações. Ela não pode
+        alterar configurações, renomear câmeras nem gerenciar usuários.
+    </p>
+
+    <form method="POST" action="{{ url_for('add_user') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+        <div class="form-row">
+            <div class="field">
+                <label for="new_username">Usuário</label>
+                <input
+                    type="text"
+                    id="new_username"
+                    name="username"
+                    minlength="3"
+                    maxlength="64"
+                    autocomplete="off"
+                    autocapitalize="none"
+                    spellcheck="false"
+                    required>
+            </div>
+
+            <div class="field">
+                <label for="new_password">Senha</label>
+                <input
+                    type="password"
+                    id="new_password"
+                    name="password"
+                    minlength="8"
+                    autocomplete="new-password"
+                    required>
+                <span class="hint">Use pelo menos 8 caracteres.</span>
+            </div>
+
+            <div class="field">
+                <label for="new_confirmation">Confirme a senha</label>
+                <input
+                    type="password"
+                    id="new_confirmation"
+                    name="confirmation"
+                    minlength="8"
+                    autocomplete="new-password"
+                    required>
+            </div>
+        </div>
+
+        <div class="actions">
+            <button type="submit" class="btn btn-primary">
+                Adicionar conta
+            </button>
+        </div>
+    </form>
+</div>
+
+<div class="card section">
+    <h2>Contas cadastradas</h2>
+    <p class="subtitle">
+        {{ users|length }} conta(s). A conta de administrador não pode ser
+        removida por aqui.
+    </p>
+
+    <div class="user-list">
+        {% for user in users %}
+        <div class="user-row">
+            <div class="user-info">
+                <strong title="{{ user.username }}">{{ user.username }}</strong>
+                <span class="badge-role badge-role-{{ user.role }}">
+                    {{ 'Administrador' if user.role == 'admin' else 'Convidado' }}
+                </span>
+                {% if user.username == current_username %}
+                <span class="user-you">você</span>
+                {% endif %}
+            </div>
+
+            <div class="user-actions">
+                {% if user.role == 'admin' %}
+                    {% if user.username == current_username %}
+                    <a href="{{ url_for('change_password') }}" class="btn btn-small">
+                        Alterar minha senha
+                    </a>
+                    {% endif %}
+                {% else %}
+                <details class="user-reset">
+                    <summary class="btn btn-small">Definir nova senha</summary>
+                    <form method="POST" action="{{ url_for('reset_user_password') }}">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <input type="hidden" name="username" value="{{ user.username }}">
+
+                        <div class="field">
+                            <label for="user_password_{{ loop.index }}">Nova senha</label>
+                            <input
+                                type="password"
+                                id="user_password_{{ loop.index }}"
+                                name="password"
+                                minlength="8"
+                                autocomplete="new-password"
+                                required>
+                        </div>
+
+                        <div class="field">
+                            <label for="user_confirmation_{{ loop.index }}">Confirme a senha</label>
+                            <input
+                                type="password"
+                                id="user_confirmation_{{ loop.index }}"
+                                name="confirmation"
+                                minlength="8"
+                                autocomplete="new-password"
+                                required>
+                        </div>
+
+                        <button type="submit" class="btn btn-small btn-primary">
+                            Salvar nova senha
+                        </button>
+                    </form>
+                </details>
+
+                <form
+                    method="POST"
+                    action="{{ url_for('remove_user') }}"
+                    onsubmit="return confirm('Remover esta conta? Essa ação não pode ser desfeita.');">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <input type="hidden" name="username" value="{{ user.username }}">
+                    <button type="submit" class="btn btn-small btn-danger">
+                        Remover
+                    </button>
+                </form>
+                {% endif %}
+            </div>
+        </div>
+        {% endfor %}
+    </div>
+</div>
+{% endblock %}

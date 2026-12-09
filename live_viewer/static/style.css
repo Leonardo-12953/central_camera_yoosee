@@ -111,6 +111,13 @@ html, body {
 .btn-add span { font-size: 1.05rem; line-height: 1; }
 .btn-add:hover, .btn-add:focus-visible { filter: brightness(1.1); outline: none; }
 .btn-add:active { transform: translateY(1px); }
+.btn-add.btn-secondary {
+  background: #1a2a38;
+  color: #d7e7f5;
+  border: 1px solid #35506a;
+  box-shadow: none;
+}
+.btn-add.btn-secondary:hover, .btn-add.btn-secondary:focus-visible { filter: brightness(1.15); }
 
 .camera-dialog {
   width: min(680px, calc(100vw - 2rem));
@@ -359,24 +366,24 @@ button.settings-gear:active { transform: rotate(35deg); }
 
 .crop-rail {
   position: absolute;
-  top: 6px;
-  bottom: 6px;
-  width: 64px;
+  top: 8px;
+  bottom: 8px;
+  width: 118px;
   z-index: 4;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
   pointer-events: none;
-  text-shadow: 0 1px 2px #000;
+  text-shadow: 0 1px 3px #000;
 }
 
-.crop-rail-left { left: 6px; }
-.crop-rail-right { right: 6px; }
+.crop-rail-left { left: 8px; }
 
 .crop-rail-title {
-  color: #cfe6f7;
-  font-size: 0.58rem;
-  letter-spacing: 0.1em;
+  color: #e7f4ff;
+  font-size: 0.66rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
   text-align: center;
   text-transform: uppercase;
 }
@@ -387,27 +394,29 @@ button.settings-gear:active { transform: rotate(35deg); }
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
-  gap: 5px;
+  gap: 6px;
   overflow: hidden;
 }
 
 .crop-thumb {
   flex: 0 0 auto;
-  border: 1px solid rgba(160, 210, 240, 0.45);
-  border-radius: 4px;
+  border: 1px solid rgba(170, 220, 255, 0.55);
+  border-radius: 8px;
   overflow: hidden;
   background: #05080c;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.55);
 }
 
-.crop-thumb.face { height: 74px; }
-.crop-thumb.plate { height: 24px; }
+.crop-thumb.face { height: 148px; }
 
 .crop-thumb img {
   width: 100%;
   height: 100%;
   display: block;
   object-fit: cover;
+  image-rendering: auto;
+  backface-visibility: hidden;
+  transform: translateZ(0);
 }
 
 .crop-thumb[hidden] { display: none !important; }
@@ -580,3 +589,19 @@ button.ghost.danger:hover { background: rgba(240, 109, 109, 0.12); border-color:
   .form-grid { grid-template-columns: minmax(0, 1fr); }
   /* .card-foot já é coluna: não inverter a ordem aqui. */
 }
+
+.empty-state {
+  align-items: flex-start;
+  background: linear-gradient(180deg, var(--panel) 0%, var(--panel-2) 100%);
+  border: 1px dashed var(--border);
+  border-radius: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  grid-column: 1 / -1;
+  padding: clamp(1.4rem, 4vw, 2.6rem);
+}
+
+.empty-state h2 { margin: 0; }
+.empty-state p { color: var(--muted); margin: 0; max-width: 60ch; line-height: 1.6; }
+.empty-state .empty-hint { font-size: 0.85rem; }
