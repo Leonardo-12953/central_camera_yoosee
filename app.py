@@ -54,7 +54,7 @@ try:
 except ImportError:  # Windows
     _fcntl = None
 
-APP_VERSION = "1.5.1"
+APP_VERSION = "1.5.2"
 
 FROZEN = bool(getattr(sys, "frozen", False))
 APP_DIR = (
