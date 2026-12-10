@@ -228,6 +228,9 @@ class DetectionManager:
         # Último timestamp de captura por track_id (permite recapturar depois).
         self._face_last_capture: dict[str, dict[int, float]] = defaultdict(dict)
         self._face_attempts: dict[str, dict[int, int]] = defaultdict(dict)
+        # Espaça as tentativas: no FPS de análise várias aconteciam no mesmo
+        # segundo e o limite de tentativas acabava antes de a pessoa virar.
+        self._face_last_attempt: dict[str, dict[int, float]] = defaultdict(dict)
         self._crop_lock = threading.RLock()
         self._face_cropper: FaceCropper | None = None
         self._face_cropper_error = ""
@@ -332,6 +335,7 @@ class DetectionManager:
             self._faces.pop(camera_id, None)
             self._face_last_capture.pop(camera_id, None)
             self._face_attempts.pop(camera_id, None)
+            self._face_last_attempt.pop(camera_id, None)
         shutil.rmtree(self.events_dir / camera_id, ignore_errors=True)
         if known:
             self.logger.info("[visão] câmera %s removida da detecção", camera_id)
@@ -827,9 +831,13 @@ class DetectionManager:
         if cropper is None:
             return
 
-        faces = cropper.detect(frame)
         attempts = self._face_attempts[cam_id]
         last_capture = self._face_last_capture[cam_id]
+        last_attempt = self._face_last_attempt[cam_id]
+        # Tenta no máximo 1x por segundo por track: com a análise a 2 fps o
+        # limite de tentativas se esgotava em poucos segundos, antes de a
+        # pessoa olhar para a câmera.
+        attempt_interval = 1.0
         for item in people:
             track_id = int(item["track_id"])
             last = float(last_capture.get(track_id, 0.0))
@@ -837,19 +845,25 @@ class DetectionManager:
                 continue
             if attempts.get(track_id, 0) >= max_attempts and last <= 0:
                 continue
+            if now - float(last_attempt.get(track_id, 0.0)) < attempt_interval:
+                continue
+            last_attempt[track_id] = now
             attempts[track_id] = attempts.get(track_id, 0) + 1
             box = (item["x"], item["y"], item["w"], item["h"])
-            face = self._face_in_box(faces, box)
+            # Procura o rosto dentro da pessoa (recortando/ampliando a caixa),
+            # que é bem mais preciso que procurar no frame inteiro.
+            face = cropper.detect_in_box(frame, box)
             if face is None:
                 continue
-            # Recorte maior e com mais contexto para ficar nítido na UI.
-            crop = crop_with_padding(frame, face, 0.55, 0.70)
+            # Menos margem: o rosto ocupa mais espaço na miniatura da faixa.
+            crop = crop_with_padding(frame, face, 0.30, 0.40)
             crop = resize_keep_aspect(crop, (320, 400))
             if crop is None:
                 continue
             if self._push_crop(cam_id, crop, track_id, now):
                 last_capture[track_id] = now
                 attempts.pop(track_id, None)
+                last_attempt.pop(track_id, None)
 
         # Limpa IDs antigos para não crescer sem limite.
         stale_before = now - max(refresh_seconds * 10, 300)
@@ -857,8 +871,14 @@ class DetectionManager:
             if ts < stale_before:
                 last_capture.pop(tid, None)
                 attempts.pop(tid, None)
+                last_attempt.pop(tid, None)
+        for tid, ts in list(last_attempt.items()):
+            if ts < stale_before:
+                last_attempt.pop(tid, None)
+                attempts.pop(tid, None)
         if len(attempts) > 1000:
             attempts.clear()
+            last_attempt.clear()
         if len(last_capture) > 1000:
             last_capture.clear()
 

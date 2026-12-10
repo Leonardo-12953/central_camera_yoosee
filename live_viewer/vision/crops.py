@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import threading
 import urllib.request
 from pathlib import Path
 
@@ -40,13 +41,28 @@ def ensure_model(path: Path, url: str, logger: logging.Logger) -> Path:
 
 
 class FaceCropper:
-    """Detects faces with YuNet and devolves caixas no espaço do frame."""
+    """Detects faces with YuNet e devolve caixas no espaço do frame.
+
+    Um único detector é compartilhado por todas as câmeras, então o acesso ao
+    YuNet é serializado com ``_lock``. Sem isso, duas câmeras com resoluções
+    diferentes intercalavam ``setInputSize``/``detect`` e o OpenCV recusava o
+    frame ("Size does not match"), derrubando a captura de rosto de forma
+    aleatória.
+    """
+
+    # Abaixo disso o rosto é pequeno demais para virar uma miniatura nítida:
+    # ampliar só produz borrão. O piso é proporcional à altura do frame.
+    MIN_FACE_RATIO = 0.04
+    MIN_FACE_PIXELS = 24.0
+    # Limite de ampliação usada só para *detectar* rostos pequenos.
+    MAX_UPSCALE = 6.0
 
     def __init__(self, model_path: Path, model_url: str,
                  confidence: float, logger: logging.Logger):
         self.logger = logger
         self.detector = None
         self.error = ""
+        self._lock = threading.Lock()
         try:
             import cv2
 
@@ -58,19 +74,20 @@ class FaceCropper:
             self.error = str(exc)
             logger.warning("[visão] detector de rosto indisponível (%s)", exc)
 
-    def detect(self, frame):
-        """Lista de (x, y, w, h, score) para os rostos encontrados."""
-        if self.detector is None:
+    def _detect_array(self, image):
+        """Roda o YuNet com exclusão mútua e devolve as caixas cruas."""
+        if self.detector is None or image is None or getattr(image, "size", 0) == 0:
             return []
-        height, width = frame.shape[:2]
+        height, width = image.shape[:2]
         if width < 32 or height < 32:
             return []
-        try:
-            self.detector.setInputSize((width, height))
-            _, faces = self.detector.detect(frame)
-        except Exception as exc:  # noqa: BLE001
-            self.logger.debug("[visão] falha ao detectar rosto: %s", exc)
-            return []
+        with self._lock:
+            try:
+                self.detector.setInputSize((width, height))
+                _, faces = self.detector.detect(image)
+            except Exception as exc:  # noqa: BLE001
+                self.logger.debug("[visão] falha ao detectar rosto: %s", exc)
+                return []
         if faces is None:
             return []
         found = []
@@ -83,6 +100,78 @@ class FaceCropper:
             if w > 4 and h > 4:
                 found.append((x, y, w, h, score))
         return found
+
+    def detect(self, frame):
+        """Lista de (x, y, w, h, score) para os rostos encontrados no frame."""
+        return self._detect_array(frame)
+
+    def detect_in_box(self, frame, box, margin: float = 0.12):
+        """Detecta o melhor rosto dentro da caixa de uma pessoa.
+
+        Em vez de procurar rostos no frame inteiro (onde pessoas afastadas
+        viram poucos pixels), recorta a pessoa, amplia e só então roda o
+        YuNet. As coordenadas retornadas ficam no espaço do frame original e
+        rostos pequenos demais para uma miniatura nítida são descartados.
+        """
+        import cv2
+
+        if self.detector is None:
+            return None
+        height, width = frame.shape[:2]
+        if width < 32 or height < 32:
+            return None
+        try:
+            x, y, w, h = (float(value) for value in box[:4])
+        except (TypeError, ValueError):
+            return None
+        if w <= 1 or h <= 1:
+            return None
+
+        margin_x, margin_y = w * margin, h * margin
+        x1 = max(0, int(x - margin_x))
+        y1 = max(0, int(y - margin_y))
+        x2 = min(width, int(x + w + margin_x))
+        y2 = min(height, int(y + h + margin_y))
+        if x2 - x1 < 16 or y2 - y1 < 16:
+            return None
+
+        region = frame[y1:y2, x1:x2]
+        cw, ch = x2 - x1, y2 - y1
+        scale = 1.0
+        shortest, longest = min(cw, ch), max(cw, ch)
+        if shortest < 320:
+            # não estoura memória/tempo em caixas muito alongadas
+            scale = min(self.MAX_UPSCALE, 320.0 / shortest, 1280.0 / longest)
+            scale = max(1.0, scale)
+        if scale > 1.01:
+            region = cv2.resize(
+                region,
+                (int(cw * scale), int(ch * scale)),
+                interpolation=cv2.INTER_LINEAR,
+            )
+
+        faces = self._detect_array(region)
+        if not faces:
+            return None
+
+        min_px = max(self.MIN_FACE_PIXELS, height * self.MIN_FACE_RATIO)
+        bx1, by1 = x - margin_x, y - margin_y
+        bx2, by2 = x + w + margin_x, y + h + margin_y
+        best = None
+        for fx, fy, fw, fh, score in faces:
+            ax, ay = x1 + fx / scale, y1 + fy / scale
+            aw, ah = fw / scale, fh / scale
+            # miniatura nítida exige um mínimo nos dois eixos
+            if min(aw, ah) < min_px:
+                continue
+            cx, cy = ax + aw / 2.0, ay + ah / 2.0
+            if not (bx1 <= cx <= bx2 and by1 <= cy <= by2):
+                continue
+            # prefere o rosto maior e com maior confiança
+            rank = min(aw, ah) * max(0.01, score)
+            if best is None or rank > best[0]:
+                best = (rank, (ax, ay, aw, ah, score))
+        return None if best is None else best[1]
 
 
 def crop_with_padding(frame, box, pad_x: float = 0.25, pad_y: float = 0.30):
@@ -116,7 +205,9 @@ def resize_keep_aspect(image, size=(160, 200)):
     scale = min(target_w / width, target_h / height)
     new_w = max(1, int(round(width * scale)))
     new_h = max(1, int(round(height * scale)))
-    resized = cv2.resize(image, (new_w, new_h), interpolation=cv2.INTER_CUBIC)
+    # Reduzir com INTER_AREA evita serrilhado; ampliar com CUBIC é mais suave.
+    interpolation = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
+    resized = cv2.resize(image, (new_w, new_h), interpolation=interpolation)
     out = np.zeros((target_h, target_w, 3), dtype=np.uint8)
     x = (target_w - new_w) // 2
     y = (target_h - new_h) // 2
