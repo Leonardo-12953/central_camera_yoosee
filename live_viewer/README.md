@@ -413,8 +413,12 @@ permanece estável e o supervisor só reinicia em stall real (15 s).
 - O modelo é treinado em COCO: pode confundir pessoas com objetos parecidos.
   `confidence` e `event_cooldown_seconds` servem para ajustar falsos positivos.
 - YuNet precisa de rosto razoavelmente visível: em câmeras muito distantes ou com
-  pessoas de costas, a faixa de rostos pode ficar vazia. A placa é apenas um
-  recorte heurístico (sem OCR), então pode errar ou não encontrar em movimento.
+  pessoas de costas, a faixa de rostos pode ficar vazia. O detector procura o
+  rosto **dentro da caixa da pessoa** (recortando e ampliando a região), mas
+  descarta rostos com menos de ~4% da altura do frame: ampliar um rosto de
+  poucos pixels só produziria um borrão, então é melhor não exibir do que mostrar
+  um recorte irreconhecível. A placa é apenas um recorte heurístico (sem OCR),
+  então pode errar ou não encontrar em movimento.
 - A estimativa de velocidade dos veículos ainda não está implementada; os
   recortes de placa ficam salvos para servir de base a essa etapa futura.
 - Sem autenticação de usuários; é um visualizador local.
