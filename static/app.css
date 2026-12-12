@@ -992,3 +992,95 @@ input:focus {
     display: inline-flex;
     margin: 0;
 }
+
+/* ---------- Eventos de detecção ---------- */
+
+.events-toolbar {
+    align-items: flex-end;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1rem;
+    margin-bottom: 0.5rem;
+}
+
+.events-toolbar .field {
+    margin: 0;
+    min-width: 220px;
+}
+
+.events-toolbar .hint {
+    color: var(--muted);
+    font-size: 0.85rem;
+    margin: 0 0 0.45rem;
+}
+
+.event-grid {
+    display: grid;
+    gap: 1rem;
+    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+    margin-top: 1rem;
+}
+
+.event-card {
+    background: var(--panel-2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+
+.event-thumb {
+    aspect-ratio: 16 / 9;
+    background: #04090e;
+    display: block;
+    position: relative;
+}
+
+.event-thumb img {
+    display: block;
+    height: 100%;
+    object-fit: cover;
+    width: 100%;
+}
+
+.event-thumb.thumb-missing::after {
+    color: var(--muted);
+    content: "Snapshot indisponível";
+    font-size: 0.8rem;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    position: absolute;
+}
+
+.event-body {
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+    padding: 0.65rem 0.8rem 0.8rem;
+}
+
+.event-when {
+    color: var(--muted);
+    font-size: 0.82rem;
+}
+
+.event-meta {
+    color: var(--accent);
+    font-size: 0.8rem;
+}
+
+.text-danger {
+    color: var(--danger);
+}
+
+@media (max-width: 640px) {
+    .event-grid {
+        grid-template-columns: 1fr;
+    }
+
+    .events-toolbar .field {
+        min-width: 100%;
+    }
+}

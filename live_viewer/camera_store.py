@@ -458,3 +458,52 @@ def update_camera(config_path: Path, secrets_path: Path, camera_id: str,
         _atomic_write_json(config_path, config_raw, config_mode)
 
     return _camera_spec(camera_id, secret, fields), password
+
+
+def update_camera_detection(config_path: Path, camera_id: str,
+                            enabled: bool | None) -> CameraSpec:
+    """Liga/desliga a IA de uma câmera sem tocar no stream ou na senha.
+
+    `None` remove a opção da câmera e volta a herdar o `detection.enabled`
+    global. Os demais dados da câmera são preservados exatamente como estão.
+    """
+    if not _ID_VALID_RE.fullmatch(camera_id):
+        raise ConfigError("Identificador da câmera inválido.")
+
+    with _WRITE_LOCK:
+        config_raw = _read_json(config_path, "config.json")
+        cameras = config_raw.get("cameras")
+        if not isinstance(cameras, list):
+            raise ConfigError("config.json não contém uma lista de câmeras.")
+        item = next(
+            (entry for entry in cameras
+             if isinstance(entry, dict) and entry.get("id") == camera_id),
+            None,
+        )
+        if item is None:
+            raise ConfigError("Câmera não encontrada.")
+        secret = str(item.get("secret") or "").strip()
+        if not secret:
+            raise ConfigError("Câmera sem chave de segredo válida.")
+
+        if enabled is None:
+            item.pop("detection_enabled", None)
+        else:
+            item["detection_enabled"] = bool(enabled)
+
+        # Revalida a ficha inteira para o runtime receber um CameraSpec
+        # completo, sem depender de um reinício do viewer. Configurações
+        # antigas sem `name` usam o id, como o load_config já faz.
+        fields = _validate_camera_fields(
+            {**item, "name": item.get("name") or camera_id, "password": ""},
+            password_required=False,
+        )
+
+        config_mode = 0o644
+        try:
+            config_mode = stat.S_IMODE(config_path.stat().st_mode)
+        except OSError:
+            pass
+        _atomic_write_json(config_path, config_raw, config_mode)
+
+    return _camera_spec(camera_id, secret, fields)

@@ -3,6 +3,15 @@
 
   const BASE_PATH = (document.documentElement.dataset.basePath || "").replace(/\/$/, "");
   const apiUrl = (p) => `${BASE_PATH}${p.startsWith("/") ? p : "/" + p}`;
+  const csrfToken = () => (
+    window.__LYSEC_CSRF__
+    || document.querySelector('meta[name="csrf-token"]')?.content
+    || ""
+  ).trim();
+  const withCsrf = (headers = {}) => {
+    const token = csrfToken();
+    return token ? { ...headers, "X-CSRF-Token": token } : { ...headers };
+  };
 
   const cards = Array.from(document.querySelectorAll("[data-camera]"));
   const players = new Map();
@@ -100,12 +109,12 @@
     if (!canvas) return;
 
     const detections = Array.isArray(state && state.detections) ? state.detections : [];
+    const enabled = Boolean(state && state.enabled);
     const updated = state && state.updated_at ? Date.parse(state.updated_at) : 0;
     const stale = !updated || Date.now() - updated > 6000;
-    const visible = stale ? [] : detections;
+    const visible = (!enabled || stale) ? [] : detections;
 
     if (badge) {
-      const enabled = Boolean(state && state.enabled);
       badge.classList.toggle("hidden", !enabled);
       if (enabled) {
         badge.textContent = state.status === "error"
@@ -151,6 +160,65 @@
       const y = offsetY + item.ny * drawHeight;
       ctx.strokeRect(x, y, (item.nw || 0) * drawWidth, (item.nh || 0) * drawHeight);
     }
+  }
+
+  // ------------------------------------------------------ liga/desliga da IA
+  function applyDetectionToggle(card, enabled, pending = false) {
+    const button = q(card, "ai-toggle");
+    const label = q(card, "ai-toggle-label");
+    if (!button) return;
+    const on = Boolean(enabled);
+    button.classList.toggle("off", !on);
+    button.setAttribute("aria-pressed", on ? "true" : "false");
+    button.title = pending
+      ? "Salvando a configuração da IA…"
+      : (on
+        ? "Desligar a detecção de IA nesta câmera"
+        : "Ligar a detecção de IA nesta câmera");
+    if (label) label.textContent = pending ? "Salvando…" : (on ? "IA ligada" : "IA desligada");
+  }
+
+  function wireDetectionToggle(card) {
+    const button = q(card, "ai-toggle");
+    if (!button) return;
+    applyDetectionToggle(card, button.getAttribute("aria-pressed") === "true");
+
+    button.addEventListener("click", async () => {
+      if (button.disabled) return;
+      const camId = card.dataset.camera;
+      const previous = button.getAttribute("aria-pressed") === "true";
+      const next = !previous;
+      button.disabled = true;
+      applyDetectionToggle(card, next, true);
+      try {
+        const response = await fetch(
+          apiUrl(`/api/cameras/${encodeURIComponent(camId)}/detection`),
+          {
+            method: "POST",
+            headers: withCsrf({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ enabled: next }),
+          },
+        );
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok || !result.ok) {
+          throw new Error(result.error || `HTTP ${response.status}`);
+        }
+        const effective = typeof result.enabled === "boolean" ? result.enabled : next;
+        applyDetectionToggle(card, effective);
+        if (!effective) {
+          // Some com as caixas e rostos na hora, sem esperar o próximo poll.
+          drawDetections(card, { enabled: false, detections: [] });
+          renderCrops(card, { faces: [] });
+        }
+      } catch (error) {
+        applyDetectionToggle(card, previous);
+        button.title = error && error.message
+          ? `Não foi possível alterar a IA: ${error.message}`
+          : "Não foi possível alterar a IA. Tente novamente.";
+      } finally {
+        button.disabled = false;
+      }
+    });
   }
 
   // ---------------------------------------------------------- recortes laterais
@@ -215,10 +283,20 @@
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const data = await response.json();
       const byId = new Map((data.cameras || []).map((c) => [c.camera_id || c.id, c]));
+      // Privacidade: desligar os recortes esconde a faixa na hora, mesmo que
+      // o backend ainda tenha fotos antigas em memória.
+      const showFaces = data.crop_faces !== false;
       for (const card of cards) {
         const state = byId.get(card.dataset.camera);
         drawDetections(card, state);
-        renderCrops(card, state);
+        const cameraOn = Boolean(state && state.enabled);
+        const rail = q(card, "faces");
+        if (rail) rail.hidden = !showFaces || !cameraOn;
+        renderCrops(card, showFaces && cameraOn ? state : { faces: [] });
+        const toggle = q(card, "ai-toggle");
+        if (state && toggle && !toggle.disabled) {
+          applyDetectionToggle(card, state.enabled);
+        }
       }
     } catch (_) {
       for (const card of cards) drawDetections(card, null);
@@ -639,6 +717,7 @@
         const response = await fetch(apiUrl(`/api/cameras/${encodeURIComponent(camId)}/restart`), {
           method: "POST",
           cache: "no-store",
+          headers: withCsrf({}),
         });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
 
@@ -754,6 +833,7 @@
   for (const card of cards) {
     wireButtons(card);
     wireReplay(card);
+    wireDetectionToggle(card);
     startPlayer(card);
   }
   poll();

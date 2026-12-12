@@ -5,7 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="robots" content="noindex, nofollow">
     <title>{% block title %}LYSec Play{% endblock %}</title>
-    <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+    <link rel="icon" type="image/x-icon" href="{{ url_for('static', filename='favicon.ico') }}?v={{ app_version }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}?v={{ app_version }}">
 </head>
 <body>
     <header class="topbar">
@@ -14,6 +15,7 @@
             <nav class="nav" aria-label="Menu principal">
                 <a href="{{ url_for('cameras') }}">Gravações</a>
                 {% if live_viewer_enabled %}<a href="{{ url_for('live_viewer_proxy') }}">Ao vivo</a>{% endif %}
+                {% if live_viewer_enabled %}<a href="{{ url_for('events_page') }}">Eventos</a>{% endif %}
                 {% if auth_is_admin %}
                 <a href="{{ url_for('config_page') }}">Configurações</a>
                 <a href="{{ url_for('users_page') }}">Usuários</a>
@@ -46,7 +48,7 @@
         </div>
     </footer>
 
-    <script src="{{ url_for('static', filename='app.js') }}"></script>
+    <script src="{{ url_for('static', filename='app.js') }}?v={{ app_version }}"></script>
     {% block scripts %}{% endblock %}
 </body>
 </html>

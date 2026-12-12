@@ -25,9 +25,10 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from camera_manager import DetectionConfig, CameraSpec
+from camera_manager import DetectionConfig, NotificationConfig, CameraSpec
 from vision.coco import label as class_label
 from vision.crops import FaceCropper, crop_with_padding, resize_keep_aspect
+from vision.notifier import Notifier
 from vision.yolov9_onnx import YOLOv9Detector
 
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -36,6 +37,87 @@ PERSON_CLASS_ID = 0
 # Classes de veículo não são usadas no player (recorte de placa removido).
 FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
 FFPROBE = shutil.which("ffprobe") or "ffprobe"
+
+# Portão de movimento: miniaturas em tons de cinza são comparadas a cada
+# frame. Valores conservadores: qualquer mudança relevante religa a IA, e
+# ruído leve não mantém a inferência ligada à toa.
+_MOTION_THUMB = (256, 144)
+_MOTION_PIXEL_DELTA = 18
+_MOTION_MIN_CHANGED = 40
+_MOTION_WARMUP_FRAMES = 3
+_MOTION_FORCE_SECONDS = 3.0
+
+
+def _cv_thread_limit() -> int:
+    """Quantas threads o OpenCV pode usar (o padrão gasta CPU demais).
+
+    Medido com o YOLOv9-t: 8 threads consumiam ~429 ms de CPU por inferência;
+    4 threads faziam o mesmo em ~62 ms de parede e ~234 ms de CPU. O limite
+    pode ser ajustado por ``LYSEC_CV_THREADS``.
+    """
+    raw = os.environ.get("LYSEC_CV_THREADS", "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return max(1, min(4, os.cpu_count() or 1))
+
+
+class _MotionGate:
+    """Pula a inferência quando a cena está parada e sem pessoas.
+
+    A comparação é feita em miniaturas (256x144), o que custa menos de 1 ms.
+    Quando há qualquer mudança de pixels, a análise volta imediatamente; como
+    rede de segurança, uma análise completa roda a cada poucos segundos mesmo
+    sem movimento. Desligar ``motion_gate`` mantém o comportamento antigo.
+    """
+
+    def __init__(self) -> None:
+        self._previous = None
+        self._last_analysis = 0.0
+        self._frames = 0
+
+    @staticmethod
+    def _gray(frame):
+        import cv2
+
+        small = cv2.resize(frame, _MOTION_THUMB, interpolation=cv2.INTER_AREA)
+        return cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+
+    def should_analyze(self, frame, now: float, people_present: bool,
+                       enabled: bool = True) -> bool:
+        if not enabled:
+            return True
+        try:
+            gray = self._gray(frame)
+        except Exception:  # noqa: BLE001 - em dúvida, analisa
+            return True
+        previous, self._previous = self._previous, gray
+        self._frames += 1
+
+        # Quem já está sendo rastreado precisa de atualização contínua.
+        if people_present:
+            self._last_analysis = now
+            return True
+        if previous is None or self._frames <= _MOTION_WARMUP_FRAMES:
+            self._last_analysis = now
+            return True
+        if now - self._last_analysis >= _MOTION_FORCE_SECONDS:
+            self._last_analysis = now
+            return True
+
+        import cv2
+
+        diff = cv2.absdiff(gray, previous)
+        changed = cv2.countNonZero(
+            cv2.threshold(diff, _MOTION_PIXEL_DELTA, 255, cv2.THRESH_BINARY)[1]
+        )
+        if changed >= _MOTION_MIN_CHANGED:
+            self._last_analysis = now
+            return True
+        return False
+
 
 
 @dataclass
@@ -124,18 +206,22 @@ class _FrameReader:
 
         if self.proc is None or self.proc.stdout is None:
             return None
-        buffer = bytearray()
-        while len(buffer) < self.frame_size:
+        # readinto() evita as duas cópias que o código antigo fazia
+        # (bytes + .copy()) para cada frame.
+        buffer = bytearray(self.frame_size)
+        view = memoryview(buffer)
+        filled = 0
+        while filled < self.frame_size:
             try:
-                chunk = self.proc.stdout.read(self.frame_size - len(buffer))
+                count = self.proc.stdout.readinto(view[filled:])
             except (OSError, ValueError):  # pipe fechado por stop()
                 return None
-            if not chunk:
+            if not count:
                 return None
-            buffer.extend(chunk)
-        return np.frombuffer(bytes(buffer), dtype=np.uint8).reshape(
+            filled += count
+        return np.frombuffer(buffer, dtype=np.uint8).reshape(
             (self.height, self.width, 3)
-        ).copy()
+        )
 
     def stop(self) -> None:
         # stop() pode ser chamado pelo worker e por remove_camera()/stop() ao
@@ -201,7 +287,8 @@ def _probe_resolution(playlist: Path, spec: CameraSpec) -> tuple[int, int]:
 
 class DetectionManager:
     def __init__(self, config: DetectionConfig, cameras: list[CameraSpec],
-                 base_dir: Path, logger: logging.Logger, base_path: str = ""):
+                 base_dir: Path, logger: logging.Logger, base_path: str = "",
+                 notifications: NotificationConfig | None = None):
         self.config = config
         self.cameras = {spec.id: spec for spec in cameras}
         self.base_dir = Path(base_dir)
@@ -209,11 +296,17 @@ class DetectionManager:
         self.models_dir = self.base_dir / "models"
         self.logger = logger
         self.base_path = (base_path or "").rstrip("/")
+        self._notifier = Notifier(
+            notifications or NotificationConfig(), logger
+        )
         self.stop_event = threading.Event()
         self._detector: YOLOv9Detector | None = None
         self._detector_lock = threading.RLock()
         self._detector_error = ""
         self._state_lock = threading.RLock()
+        # Serializa ligar/desligar a detecção de cada câmera: o worker antigo
+        # precisa terminar antes de outro começar com um novo stop event.
+        self._lifecycle_lock = threading.RLock()
         self._states: dict[str, CameraDetectionState] = {}
         self._events_lock = threading.RLock()
         self._memory_events: dict[str, deque] = defaultdict(lambda: deque(maxlen=200))
@@ -248,51 +341,79 @@ class DetectionManager:
                 message="Aguardando stream" if enabled else "Detecção desativada",
             )
             self._load_recent_events(spec.id)
-            self._load_recent_crops(spec.id)
+            if enabled:
+                self._load_recent_crops(spec.id)
             with self._events_lock:
                 self._states[spec.id].events = len(self._memory_events.get(spec.id, ()))
                 self._states[spec.id].faces = list(self._faces.get(spec.id, ()))
 
     # ------------------------------------------------------------------ API
     def add_camera(self, spec: CameraSpec) -> None:
-        """Registra uma câmera criada pela interface e inicia sua detecção."""
-        enabled = self._enabled_for(spec)
-        with self._state_lock:
-            stop = self._camera_stop.get(spec.id)
-            if stop is None:
-                stop = threading.Event()
-                self._camera_stop[spec.id] = stop
-        with self._state_lock:
-            known = spec.id in self._states
-        if not known:
-            self._load_recent_events(spec.id)
-            self._load_recent_crops(spec.id)
-        with self._events_lock:
-            count = len(self._memory_events.get(spec.id, ()))
-        with self._state_lock:
-            self.cameras[spec.id] = spec
-            state = self._states.get(spec.id)
-            if state is None:
-                state = CameraDetectionState(
-                    camera_id=spec.id,
-                    enabled=enabled,
-                    status="idle" if enabled else "disabled",
-                    message="Aguardando stream" if enabled else "Detecção desativada",
-                )
-                self._states[spec.id] = state
-            state.enabled = enabled
-            state.events = count
-            with self._events_lock:
-                state.faces = list(self._faces.get(spec.id, ()))
-            if not enabled:
-                state.status = "disabled"
-                state.message = "Detecção desativada"
-            elif self._detector_error:
-                state.status = "error"
-                state.message = "Modelo de visão indisponível"
+        """Registra/atualiza uma câmera e ajusta a detecção na hora.
 
+        Além de criar câmeras novas, esta rotina é chamada quando a ficha da
+        câmera muda (nome, stream, `detection_enabled`). Ligar/desligar a IA
+        precisa encerrar o worker antigo de verdade: só marcar o estado como
+        desativado deixaria a inferência e os snapshots rodando em segundo
+        plano.
+        """
+        enabled = self._enabled_for(spec)
+        with self._lifecycle_lock:
+            with self._state_lock:
+                stop = self._camera_stop.get(spec.id)
+                if stop is None:
+                    stop = threading.Event()
+                    self._camera_stop[spec.id] = stop
+                known = spec.id in self._states
+            if not known:
+                self._load_recent_events(spec.id)
+                if enabled:
+                    self._load_recent_crops(spec.id)
+            with self._events_lock:
+                count = len(self._memory_events.get(spec.id, ()))
+                faces = list(self._faces.get(spec.id, ()))
+            with self._state_lock:
+                self.cameras[spec.id] = spec
+                state = self._states.get(spec.id)
+                was_enabled = bool(state.enabled) if state is not None else False
+                if state is None:
+                    state = CameraDetectionState(
+                        camera_id=spec.id,
+                        enabled=enabled,
+                        status="idle" if enabled else "disabled",
+                        message="Aguardando stream" if enabled else "Detecção desativada",
+                    )
+                    self._states[spec.id] = state
+                state.enabled = enabled
+                state.events = count
+                state.faces = faces
+                if not enabled:
+                    state.status = "disabled"
+                    state.message = "Detecção desativada"
+                    state.detections = []
+                    state.faces = []
+                elif self._detector_error:
+                    state.status = "error"
+                    state.message = "Modelo de visão indisponível"
+                elif not was_enabled and state.status in {"disabled", "stopped"}:
+                    state.status = "idle"
+                    state.message = "Aguardando stream"
+
+            if enabled:
+                if stop.is_set():
+                    # O event antigo foi usado para encerrar o worker anterior;
+                    # um novo worker precisa de um event limpo.
+                    stop = threading.Event()
+                    with self._state_lock:
+                        self._camera_stop[spec.id] = stop
+                self._start_camera_worker(spec, stop)
+            else:
+                self._stop_camera_worker(spec.id, stop)
+
+    def _start_camera_worker(self, spec: CameraSpec,
+                             stop: threading.Event) -> None:
         thread = self._threads.get(spec.id)
-        if not enabled or (thread is not None and thread.is_alive()):
+        if thread is not None and thread.is_alive():
             return
         with self._detector_lock:
             if self._detector is None:
@@ -303,6 +424,39 @@ class DetectionManager:
         )
         self._threads[spec.id] = thread
         thread.start()
+
+    def _stop_camera_worker(self, camera_id: str,
+                            stop: threading.Event) -> None:
+        """Encerra somente o worker da câmera e limpa o estado ao vivo dela."""
+        stop.set()
+        with self._readers_lock:
+            reader = self._readers.get(camera_id)
+        if reader is not None:
+            # Desbloqueia o read() em andamento para o worker sair logo.
+            reader.stop()
+        thread = self._threads.pop(camera_id, None)
+        if (thread is not None and thread.is_alive()
+                and thread is not threading.current_thread()):
+            thread.join(timeout=8)
+        # O histórico de eventos/snapshots permanece; só a fila de rostos e
+        # as caixas daquela câmera são limpas para não parecer detecção ativa.
+        with self._events_lock:
+            self._faces.pop(camera_id, None)
+            self._seen_tracks.pop(camera_id, None)
+            self._last_event.pop(camera_id, None)
+            self._face_last_capture.pop(camera_id, None)
+            self._face_attempts.pop(camera_id, None)
+            self._face_last_attempt.pop(camera_id, None)
+        with self._state_lock:
+            state = self._states.get(camera_id)
+            if state is not None:
+                state.enabled = False
+                state.status = "disabled"
+                state.message = "Detecção desativada"
+                state.detections = []
+                state.faces = []
+                state.updated_at = time.time()
+        self.logger.info("[visão] detecção desativada em %s", camera_id)
 
     def rename_camera(self, camera_id: str, spec: CameraSpec) -> None:
         """Atualiza o nome usado nos eventos após uma renomeação pela UI."""
@@ -360,9 +514,24 @@ class DetectionManager:
 
     def start(self) -> None:
         self._start_pruner()
+        self._notifier.start()
+        if self._notifier.enabled():
+            self.logger.info("[notificações] alertas de detecção ativos")
         if not self.config.enabled:
             self.logger.info("[visão] detecção desativada na configuração")
             return
+        # Sem este limite o OpenCV usa todos os núcleos em cada inferência,
+        # o que consome muito mais CPU sem ganho prático de latência.
+        try:
+            import cv2
+
+            threads = _cv_thread_limit()
+            cv2.setNumThreads(threads)
+            self.logger.info(
+                "[visão] OpenCV limitado a %d thread(s) para reduzir CPU", threads
+            )
+        except Exception:  # noqa: BLE001 - sem cv2 a detecção já falha adiante
+            pass
         try:
             with self._detector_lock:
                 name = Path(self.config.model).name or "yolov9t.onnx"
@@ -439,6 +608,7 @@ class DetectionManager:
             thread.join(timeout=6)
         if self._prune_thread is not None and self._prune_thread.is_alive():
             self._prune_thread.join(timeout=6)
+        self._notifier.stop()
         self.logger.info("[visão] workers encerrados")
 
     # ------------------------------------------------------------ retenção
@@ -547,9 +717,21 @@ class DetectionManager:
             )
         return removed
 
+    def _clear_faces(self) -> None:
+        """Esvazia a fila e o estado dos recortes (privacidade/LGPD)."""
+        with self._events_lock:
+            self._faces.clear()
+        with self._state_lock:
+            for state in self._states.values():
+                state.faces = []
+
     def update_config(self, config: DetectionConfig) -> None:
         old = self.config
         self.config = config
+        # Desligar os recortes precisa esconder também o que já estava na fila
+        # e na API; não basta parar de capturar fotos novas.
+        if getattr(old, "crop_faces", True) and not getattr(config, "crop_faces", True):
+            self._clear_faces()
         # Recria filas se o tamanho mudou (preserva os itens mais recentes).
         if int(config.crop_queue_size) != int(old.crop_queue_size):
             new_size = max(1, int(config.crop_queue_size))
@@ -560,6 +742,14 @@ class DetectionManager:
             with self._state_lock:
                 for cam_id, state in self._states.items():
                     state.faces = list(self._faces.get(cam_id, ()))
+
+    def update_notifications(self, config: NotificationConfig) -> None:
+        """Aplica novos canais de alerta sem reiniciar a detecção."""
+        self._notifier.update_config(config)
+
+    @property
+    def notifications(self) -> NotificationConfig:
+        return self._notifier.config
 
     def status(self) -> dict:
         with self._state_lock:
@@ -574,6 +764,7 @@ class DetectionManager:
             "crop_queue_size": int(self.config.crop_queue_size),
             "crop_refresh_seconds": int(getattr(self.config, "crop_refresh_seconds", 20)),
             "crop_faces": bool(getattr(self.config, "crop_faces", True)),
+            "motion_gate": bool(getattr(self.config, "motion_gate", True)),
             "max_width": int(self.config.max_width),
             "face_confidence": float(self.config.face_confidence),
             "fps": self.config.fps,
@@ -746,6 +937,8 @@ class DetectionManager:
                 cam_id, status="running", message="Analisando frames",
                 frame_width=width, frame_height=height,
             )
+            gate = _MotionGate()
+            people_active = False
             try:
                 reader.start()
                 while not self._stopped(stop):
@@ -754,7 +947,16 @@ class DetectionManager:
                         if reader.poll() is not None or self._stopped(stop):
                             break
                         continue
-                    self._process_frame(spec, frame, tracker, width, height, stop)
+                    # Cena parada e sem ninguém: pula a inferência (economia
+                    # de CPU). Movimento ou pessoas reativam na hora.
+                    if not gate.should_analyze(
+                        frame, time.monotonic(), people_active,
+                        bool(getattr(self.config, "motion_gate", True)),
+                    ):
+                        continue
+                    people_active = self._process_frame(
+                        spec, frame, tracker, width, height, stop
+                    )
             except Exception as exc:  # noqa: BLE001 - não derruba o viewer
                 self.logger.exception("[%s][visão] falha no worker: %s", cam_id, exc)
                 self._set_state(cam_id, status="error", message=str(exc)[:300])
@@ -768,7 +970,22 @@ class DetectionManager:
                                 message="Aguardando próximo segmento HLS")
                 self._pause(stop, 2.0)
 
-        self._set_state(cam_id, status="stopped", message="Detecção encerrada")
+        # Só atualiza o estado se este ainda for o worker atual. Se a câmera
+        # foi religada (novo stop event), o worker antigo não pode sobrescrever
+        # o estado do novo.
+        with self._state_lock:
+            current_stop = self._camera_stop.get(cam_id)
+        if current_stop is stop and not self.stop_event.is_set():
+            spec_now = self.cameras.get(cam_id, spec)
+            if not self._enabled_for(spec_now):
+                self._set_state(
+                    cam_id, status="disabled", message="Detecção desativada",
+                    detections=[], faces=[],
+                )
+            else:
+                self._set_state(
+                    cam_id, status="stopped", message="Detecção encerrada"
+                )
 
     def _track_items(self, tracks, width: int, height: int) -> list[dict]:
         """Converte tracks em caixas normals; `confidence` fica só internamente."""
@@ -815,7 +1032,8 @@ class DetectionManager:
                     best = face
         return best
 
-    def _capture_crops(self, spec: CameraSpec, frame, people: list[dict], now: float) -> None:
+    def _capture_crops(self, spec: CameraSpec, frame, people: list[dict],
+                       now: float, stop: threading.Event | None = None) -> None:
         """Captura rostos para a fila lateral sem mexer no overlay do player."""
         cam_id = spec.id
         max_attempts = max(1, int(self.config.crop_attempts))
@@ -839,6 +1057,8 @@ class DetectionManager:
         # pessoa olhar para a câmera.
         attempt_interval = 1.0
         for item in people:
+            if stop is not None and self._stopped(stop):
+                break
             track_id = int(item["track_id"])
             last = float(last_capture.get(track_id, 0.0))
             if now - last < refresh_seconds:
@@ -883,12 +1103,16 @@ class DetectionManager:
             last_capture.clear()
 
     def _process_frame(self, spec: CameraSpec, frame, tracker, width: int,
-                       height: int, stop: threading.Event) -> None:
+                       height: int, stop: threading.Event) -> bool:
         cam_id = spec.id
         if self._detector is None or self._stopped(stop):
-            return
+            return False
         with self._detector_lock:
             preds = self._detector.detect(frame)
+        if self._stopped(stop):
+            # A IA pode levar alguns segundos; se a câmera foi desligada nesse
+            # intervalo, nada de rostos/snapshots podem ser salvos depois.
+            return False
         tracks = tracker.update(preds, self.config.confidence)
         items = self._track_items(tracks, width, height)
 
@@ -903,16 +1127,17 @@ class DetectionManager:
             cam_id, detections=public, updated_at=now,
             status="running", message="Analisando frames",
         )
-        self._capture_crops(spec, frame, people, now)
+        self._capture_crops(spec, frame, people, now, stop)
+        found_people = bool(people)
 
-        if not self.config.snapshot:
-            return
+        if not self.config.snapshot or self._stopped(stop):
+            return found_people
         if now - self._last_event[cam_id] < self.config.event_cooldown_seconds:
-            return
+            return found_people
         seen = self._seen_tracks[cam_id]
         fresh = [item for item in public if item["track_id"] not in seen]
         if not fresh:
-            return
+            return found_people
         # Dedup por track_id, como no ClearCam: a mesma pessoa não gera
         # centenas de eventos enquanto permanece na imagem.
         for item in fresh:
@@ -921,10 +1146,14 @@ class DetectionManager:
             seen.clear()
         event = fresh[0]
         self._last_event[cam_id] = now
-        self._save_event(spec, frame, event, public, now)
+        self._save_event(spec, frame, event, public, now, stop)
+        return found_people
 
     def _save_event(self, spec: CameraSpec, frame, event: dict,
-                    detections: list[dict], now: float) -> None:
+                    detections: list[dict], now: float,
+                    stop: threading.Event | None = None) -> None:
+        if stop is not None and self._stopped(stop):
+            return
         import cv2
 
         cam_id = spec.id
@@ -974,3 +1203,5 @@ class DetectionManager:
                 if state is not None:
                     state.events += 1
         self.logger.info("[%s][visão] evento: pessoa #%s", cam_id, record["track_id"])
+        # Fila própria: webhook/ntfy/Telegram jamais seguram este worker.
+        self._notifier.enqueue(record, event_dir / filename)

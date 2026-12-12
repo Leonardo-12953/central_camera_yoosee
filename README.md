@@ -88,6 +88,13 @@ com o Central.
   salvar, a senha atual é mantida. A remoção encerra o stream e a IA, apaga a
   senha salva, os eventos e os snapshots dela; as demais câmeras continuam
   funcionando.
+- Cada cartão tem um botão **IA ligada/desligada** para parar a detecção
+  **somente naquela câmera**, sem reiniciar o vídeo. Ao desligar, o worker de
+  visão é encerrado, as caixas e a fila de rostos são limpas e novos eventos,
+  snapshots e recortes deixam de ser salvos; o histórico existente permanece.
+  A escolha fica em `detection_enabled` da câmera (`inherit`, `true` ou
+  `false`) e também pode ser alterada pela engrenagem ou pelo
+  `live_viewer/config.json`.
 - Para adicionar uma câmera pública, use **Adicionar câmera → Câmera pública**:
   só precisa do nome e do link `https://www.youtube.com/watch?v=...` de uma
   transmissão ao vivo (ou de uma URL `.m3u8`). O viewer preenche o resto
@@ -120,8 +127,13 @@ desenhadas em um `<canvas>` sobre o player, sem recodificar o vídeo.
   `iou`, `fps` (amostragem, padrão `2`), `max_width`, `classes` (deixe `person`),
   `max_age`, `min_track_len`, `event_cooldown_seconds`, `event_retention_days`
   (padrão `7`; use `0` para nunca apagar), `snapshot`, `prefer_cuda`,
-  `face_model`, `face_model_url`, `face_confidence`, `crop_queue_size` e
-  `crop_attempts`.
+  `face_model`, `face_model_url`, `face_confidence`, `crop_queue_size`,
+  `crop_attempts`, `crop_refresh_seconds`, `crop_faces` e `motion_gate`.
+- Para economizar CPU, o OpenCV é limitado a 4 threads e a inferência é pulada
+  quando a cena está parada e sem pessoas. Qualquer movimento religa na hora;
+  uma análise completa roda a cada 3s como garantia. O interruptor
+  **“Economizar CPU em cenas paradas”** fica em *Ajustes da IA*. Em máquinas
+  mais modestas, `LYSEC_CV_THREADS=2` reduz ainda mais o consumo.
 - Para desativar em uma câmera específica, adicione `"detection_enabled": false`
   ao objeto dela em `cameras`. Para desativar em todas, use
   `"detection": { "enabled": false }`.
@@ -136,6 +148,7 @@ desenhadas em um `<canvas>` sobre o player, sem recodificar o vídeo.
   placa ficam salvos para servir de base a essa etapa futura.
 - A interface consulta `GET /api/detections` (estado por câmera) e
   `GET /api/events` (histórico recente, com URL do snapshot).
+
 - As dependências `numpy` e `opencv-python-headless` já estão em
   `requirements.txt`. Se elas faltarem ou o modelo não puder ser obtido, o
   player continua funcionando normalmente — apenas a IA fica indisponível.
@@ -143,9 +156,35 @@ desenhadas em um `<canvas>` sobre o player, sem recodificar o vídeo.
   no zip e é baixado em tempo de execução. YuNet é **Apache-2.0** e o rastreador
   OC-SORT adaptado é **MIT** (créditos em `live_viewer/vision/tracker/__init__.py`).
 
+### Notificações de detecção
+
+Quando a IA registra uma pessoa, o viewer pode avisar por **webhook**,
+**ntfy** e/ou **Telegram**. Configure no botão **Notificações** da aba Ao vivo
+ou pela seção `notifications` do `live_viewer/config.json`:
+
+- `webhook_url`: recebe um `POST` JSON com câmera, horário, pessoas, caixa e
+  `snapshot_url`.
+- `ntfy_topic` e `ntfy_server` (padrão `https://ntfy.sh`): publica o alerta no
+  tópico; o corpo inclui câmera, horário e link quando `public_url` é definido.
+- `telegram_bot_token` e `telegram_chat_id`: envia o snapshot como foto na
+  conversa (ou texto, se o arquivo não existir).
+- `public_url`: endereço acessível do sistema para gerar links clicáveis nos
+  alertas, por exemplo `http://192.168.0.10:5000/ao-vivo`.
+- `enabled`: liga/desliga todos os canais de uma vez.
+
+O envio é assíncrono, com fila pequena e descarte com aviso no log se um
+serviço externo ficar lento — a análise das câmeras não espera a rede. Use o
+botão **Enviar teste** no diálogo para validar os canais na hora; o resultado
+aparece separado por canal e não exige salvar antes. A página **Eventos** do
+Central (`/eventos`) lista os últimos snapshots com filtro por câmera e
+atualização automática; ela usa o proxy `/ao-vivo` e exige login. As
+configurações de IA e notificações só são expostas ao administrador, pois podem
+conter tokens.
+
 **Para distribuir:** envie a pasta `central_cameras/` inteira, mas **remova
-`live_viewer/secrets.json` e `live_viewer/config.json` antes** — as senhas ficam
-lá em texto puro (permissão `600`) e não devem acompanhar o pacote. O exemplo
+`live_viewer/secrets.json` e `live_viewer/config.json` antes** — as senhas e os
+tokens de notificação ficam lá em texto puro (permissão `600`) e não devem
+acompanhar o pacote. O exemplo
 `live_viewer/config.example.json` pode ser distribuído. No computador de
 destino, crie `secrets.json` com as chaves usadas em `config.json`. Segmentos
 HLS, logs, `models/` e `events/` são gerados em execução e não precisam ser
@@ -156,6 +195,10 @@ No executável empacotado, o próprio `CentralCameras.exe` roda o viewer com
 destino. Se `numpy`/`opencv-python-headless` não estiverem disponíveis no
 executável, o vídeo ao vivo continua funcionando e apenas a IA fica
 indisponível, com aviso no log.
+
+O ícone do executável e o favicon do painel usam a marca em
+`static/favicon.ico`, em formato ICO com 16, 32, 48 e 256 px. O arquivo é
+incluído automaticamente no pacote.
 
 ### FFmpeg
 
@@ -189,3 +232,18 @@ build_windows.bat
 
 Os pacotes saem em `dist/`. Opções avançadas de rede, sessão e limpeza estão
 documentadas no [.env.example](.env.example).
+
+## Testes e desenvolvimento
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+O GitHub Actions roda esses testes e um lint crítico (`ruff`) em push/PR.
+
+### A interface não atualiza depois de uma alteração
+
+Os arquivos do Live Viewer usam um `?v=<hash>` automático e o painel do Central
+usa a versão do app. Se a tela ainda continuar antiga (por exemplo, em uma aba
+aberta há muito tempo), force a recarga com `Ctrl+F5`. O HTML é servido com
+`no-store`; o cache antigo só afetava JS/CSS.

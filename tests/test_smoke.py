@@ -165,6 +165,71 @@ class PackagingRegressionTests(unittest.TestCase):
         linux_build = (PROJECT / "build_linux.sh").read_text(encoding="utf-8", errors="ignore")
         self.assertIn("_internal/yt_dlp", linux_build)
 
+    def test_executable_uses_brand_icon(self) -> None:
+        icon = PROJECT / "static" / "favicon.ico"
+        self.assertTrue(icon.is_file(), "o ícone da marca deve existir")
+        self.assertEqual(icon.read_bytes()[:4], b"\x00\x00\x01\x00")
+        spec = (PROJECT / "central_cameras.spec").read_text(encoding="utf-8", errors="ignore")
+        self.assertIn("favicon.ico", spec)
+        self.assertIn("icon=str(icon_file)", spec)
+        for template in (
+            PROJECT / "templates" / "base.html",
+            PROJECT / "live_viewer" / "templates" / "index.html",
+        ):
+            html = template.read_text(encoding="utf-8", errors="ignore")
+            self.assertIn("favicon.ico", html)
+            self.assertNotIn("type=\"image/svg+xml\"", html)
+
+
+class EventsPageTests(unittest.TestCase):
+    def test_events_page_is_registered(self) -> None:
+        routes = {rule.rule for rule in central.app.url_map.iter_rules()}
+        self.assertIn("/eventos", routes)
+        self.assertTrue((PROJECT / "templates" / "events.html").is_file())
+        self.assertTrue((PROJECT / "static" / "events.js").is_file())
+
+    def test_events_nav_link_is_rendered_when_viewer_enabled(self) -> None:
+        template = (PROJECT / "templates" / "base.html").read_text(encoding="utf-8")
+        self.assertIn("url_for('events_page')", template)
+
+    def test_events_page_renders_for_authenticated_user(self) -> None:
+        with (
+            mock.patch.object(central, "auth_is_configured", return_value=True),
+            mock.patch.object(central, "_is_authenticated", return_value=True),
+            mock.patch.object(
+                central,
+                "_live_viewer_settings",
+                return_value={"enabled": True, "base_url": "http://127.0.0.1:8088"},
+            ),
+        ):
+            response = central.app.test_client().get("/eventos")
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        self.assertIn("Eventos de detecção", html)
+        self.assertIn("events.js", html)
+
+
+class ProxyPermissionTests(unittest.TestCase):
+    def test_guest_cannot_read_ai_or_notification_config(self) -> None:
+        from werkzeug.exceptions import Forbidden
+
+        for subpath in ("api/detection/config", "api/notifications/config"):
+            with self.subTest(subpath=subpath):
+                with central.app.test_request_context("/ao-vivo/" + subpath):
+                    with mock.patch.object(central, "_is_admin", return_value=False):
+                        with self.assertRaises(Forbidden):
+                            central.live_viewer_proxy(subpath)
+
+    def test_guest_cannot_post_viewer_config(self) -> None:
+        from werkzeug.exceptions import Forbidden
+
+        with central.app.test_request_context(
+            "/ao-vivo/api/notifications/config", method="POST"
+        ):
+            with mock.patch.object(central, "_is_admin", return_value=False):
+                with self.assertRaises(Forbidden):
+                    central.live_viewer_proxy("api/notifications/config")
+
 
 class ViewerConfigTests(unittest.TestCase):
     def test_empty_camera_list_is_valid(self) -> None:

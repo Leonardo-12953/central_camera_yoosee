@@ -4,10 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>LYSec Play | Live Viewer</title>
-  <link rel="stylesheet" href="{{BASE_PATH}}/static/style.css">
-  <script src="{{BASE_PATH}}/static/hls.min.js" defer></script>
-  <script src="{{BASE_PATH}}/static/player.js" defer></script>
-  <script src="{{BASE_PATH}}/static/cameras.js" defer></script>
+  <link rel="icon" type="image/x-icon" href="{{BASE_PATH}}/static/favicon.ico?v={{ASSET_VERSION}}">
+  <link rel="stylesheet" href="{{BASE_PATH}}/static/style.css?v={{ASSET_VERSION}}">
+  <script src="{{BASE_PATH}}/static/hls.min.js?v={{ASSET_VERSION}}" defer></script>
+  <script src="{{BASE_PATH}}/static/player.js?v={{ASSET_VERSION}}" defer></script>
+  <script src="{{BASE_PATH}}/static/cameras.js?v={{ASSET_VERSION}}" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -25,6 +26,9 @@
       <button type="button" class="btn-add btn-secondary" id="ai-settings-btn" title="Ajustes da detecção de rostos">
         Ajustes da IA
       </button>
+      <button type="button" class="btn-add btn-secondary" id="notifications-btn" title="Alertas de detecção (webhook, ntfy ou Telegram)">
+        Notificações
+      </button>
 {{BACK_LINK}}
       <div class="legend">
         <span class="badge live">ao vivo</span>
@@ -32,7 +36,7 @@
         <span class="badge offline">offline</span>
         <span class="badge error">erro</span>
       </div>
-      <div style="font-size:11px;color:#9ab;opacity:.9;max-width:220px;line-height:1.3;">Ambiente monitorado. Uso de imagens conforme LGPD/políticas internas.</div>
+      <div class="lgpd-note">Ambiente monitorado. Uso de imagens conforme LGPD/políticas internas.</div>
     </div>
   </header>
 
@@ -78,8 +82,15 @@
           </label>
           <span class="field-hint">Desligue para não salvar/exibir recortes de rosto (privacidade/LGPD).</span>
         </div>
+        <div class="form-field form-field-inline">
+          <label class="checkbox-label" for="ai-motion-gate">
+            <input id="ai-motion-gate" name="motion_gate" type="checkbox" checked>
+            Economizar CPU em cenas paradas
+          </label>
+          <span class="field-hint">Sem movimento e sem pessoas, a IA pausa; volta na hora em que algo aparecer.</span>
+        </div>
       </div>
-      <p class="dialog-hint" style="margin-top:10px;font-size:12px;opacity:.85;">
+      <p class="dialog-hint dialog-warning">
         Aviso: ambiente monitorado por câmeras. O uso de imagens deve respeitar a LGPD e as políticas internas do local.
       </p>
 
@@ -88,6 +99,74 @@
       <div class="dialog-actions">
         <button type="button" class="ghost" data-ai-close>Cancelar</button>
         <button type="submit" class="btn-add" id="ai-settings-submit">Salvar ajustes</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="notifications-dialog" class="camera-dialog" aria-labelledby="notifications-title">
+    <form id="notifications-form" novalidate>
+      <div class="dialog-head">
+        <div>
+          <h2 id="notifications-title">Notificações de detecção</h2>
+          <p class="dialog-hint">
+            Receba um alerta quando a IA detectar uma pessoa. O envio é assíncrono
+            e não atrasa a análise das câmeras.
+          </p>
+        </div>
+        <button type="button" class="dialog-close" data-notify-close aria-label="Fechar">×</button>
+      </div>
+
+      <div class="form-grid">
+        <div class="form-field form-field-inline span-2">
+          <label class="checkbox-label" for="notify-enabled">
+            <input id="notify-enabled" name="enabled" type="checkbox">
+            Ativar notificações de detecção
+          </label>
+          <span class="field-hint">Preencha abaixo apenas os canais que quiser usar.</span>
+        </div>
+        <div class="form-field span-2">
+          <label for="notify-webhook">Webhook (JSON)</label>
+          <input id="notify-webhook" name="webhook_url" type="url" maxlength="500"
+                 placeholder="https://exemplo.com/webhook" autocomplete="off">
+          <span class="field-hint">Recebe um POST com câmera, horário, pessoas e link do snapshot.</span>
+        </div>
+        <div class="form-field">
+          <label for="notify-ntfy-topic">Tópico do ntfy</label>
+          <input id="notify-ntfy-topic" name="ntfy_topic" type="text" maxlength="64"
+                 placeholder="minha-casa-alertas" autocomplete="off">
+        </div>
+        <div class="form-field">
+          <label for="notify-ntfy-server">Servidor ntfy</label>
+          <input id="notify-ntfy-server" name="ntfy_server" type="url" maxlength="500"
+                 value="https://ntfy.sh" autocomplete="off">
+          <span class="field-hint">Use o seu servidor se não quiser o ntfy.sh público.</span>
+        </div>
+        <div class="form-field">
+          <label for="notify-telegram-token">Token do bot (Telegram)</label>
+          <input id="notify-telegram-token" name="telegram_bot_token" type="password"
+                 maxlength="128" autocomplete="new-password">
+        </div>
+        <div class="form-field">
+          <label for="notify-telegram-chat">Chat ID (Telegram)</label>
+          <input id="notify-telegram-chat" name="telegram_chat_id" type="text"
+                 maxlength="64" placeholder="123456789" autocomplete="off">
+          <span class="field-hint">O snapshot vai como foto na conversa.</span>
+        </div>
+        <div class="form-field span-2">
+          <label for="notify-public-url">URL pública para links (opcional)</label>
+          <input id="notify-public-url" name="public_url" type="url" maxlength="500"
+                 placeholder="http://192.168.0.10:5000/ao-vivo" autocomplete="off">
+          <span class="field-hint">Se o alerta for lido fora da rede local, informe o endereço acessível do sistema.</span>
+        </div>
+      </div>
+
+      <p class="form-error" id="notifications-error" hidden></p>
+      <p class="form-success" id="notifications-test-result" hidden></p>
+
+      <div class="dialog-actions">
+        <button type="button" class="ghost" id="notifications-test">Enviar teste</button>
+        <button type="button" class="ghost" data-notify-close>Cancelar</button>
+        <button type="submit" class="btn-add" id="notifications-submit">Salvar notificações</button>
       </div>
     </form>
   </dialog>

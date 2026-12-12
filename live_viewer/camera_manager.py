@@ -18,11 +18,13 @@ import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from ffmpeg_manager import FFmpegProcess, cleanup_stale_pidfile
 from vision.coco import COCO_LABELS, DEFAULT_CLASSES
 
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+NTFY_TOPIC_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 RESTART_REASON = "Reinício solicitado pela interface"
 
@@ -65,6 +67,9 @@ class DetectionConfig:
     crop_refresh_seconds: int = 20
     # Permite desligar os recortes de rosto (LGPD/privacidade).
     crop_faces: bool = True
+    # Economia de CPU: pula a inferência quando a cena está parada e sem
+    # ninguém rastreado; qualquer movimento religa a análise na hora.
+    motion_gate: bool = True
 
 
 @dataclass(frozen=True)
@@ -112,6 +117,26 @@ class HlsConfig:
     replay_minutes: int = 30
 
 
+@dataclass(frozen=True)
+class NotificationConfig:
+    """Canais de alerta disparados quando a IA registra um evento.
+
+    O envio é assíncrono: webhook, ntfy e Telegram são opcionais e podem ser
+    combinados. Nenhum deles bloqueia a detecção.
+    """
+
+    enabled: bool = False
+    webhook_url: str = ""
+    ntfy_topic: str = ""
+    ntfy_server: str = "https://ntfy.sh"
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+    # URL pública do viewer/Central para transformar o snapshot em link
+    # clicável (ex.: http://192.168.0.10:5000/ao-vivo).
+    public_url: str = ""
+    timeout_seconds: int = 8
+
+
 def _require(data: dict, key: str, where: str):
     if key not in data:
         raise ConfigError(f"campo obrigatório ausente em {where}: {key}")
@@ -155,6 +180,83 @@ def _as_float(value, default: float, where: str, minimum: float, maximum: float)
     if not minimum <= number <= maximum:
         raise ConfigError(f"{where} deve estar entre {minimum} e {maximum}")
     return number
+
+
+def _one_line(value, where: str, limit: int = 500) -> str:
+    text = str(value or "").strip()
+    if any(char in text for char in "\r\n\t"):
+        raise ConfigError(f"{where} não pode ter quebras de linha")
+    if len(text) > limit:
+        raise ConfigError(f"{where} é longo demais (máximo {limit} caracteres)")
+    return text
+
+
+def _http_url(value, where: str) -> str:
+    text = _one_line(value, where)
+    if not text:
+        return ""
+    parsed = urlsplit(text)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ConfigError(f"{where} deve ser uma URL http(s) válida")
+    return text
+
+
+def notification_config(raw) -> NotificationConfig:
+    """Valida a seção ``notifications`` do config.json."""
+    value = raw if isinstance(raw, dict) else {}
+    topic = _one_line(value.get("ntfy_topic"), "notifications.ntfy_topic", 64)
+    if topic and not NTFY_TOPIC_RE.fullmatch(topic):
+        raise ConfigError(
+            "notifications.ntfy_topic deve usar apenas letras, números, _ e -"
+        )
+    token = _one_line(
+        value.get("telegram_bot_token"), "notifications.telegram_bot_token", 128
+    )
+    chat_id = _one_line(
+        value.get("telegram_chat_id"), "notifications.telegram_chat_id", 64
+    )
+    return NotificationConfig(
+        enabled=_as_bool(
+            value.get("enabled"), False, "notifications.enabled"
+        ),
+        webhook_url=_http_url(
+            value.get("webhook_url"), "notifications.webhook_url"
+        ),
+        ntfy_topic=topic,
+        ntfy_server=_http_url(
+            value.get("ntfy_server") or NotificationConfig.ntfy_server,
+            "notifications.ntfy_server",
+        ),
+        telegram_bot_token=token,
+        telegram_chat_id=chat_id,
+        public_url=_http_url(
+            value.get("public_url"), "notifications.public_url"
+        ).rstrip("/"),
+        timeout_seconds=max(
+            2,
+            min(
+                30,
+                _positive_int(
+                    value.get("timeout_seconds"),
+                    NotificationConfig.timeout_seconds,
+                    "notifications.timeout_seconds",
+                ),
+            ),
+        ),
+    )
+
+
+def load_notification_config(path: Path) -> NotificationConfig:
+    """Lê apenas a seção de notificações, mantendo o formato antigo do config."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise ConfigError(f"não foi possível ler {path}: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise ConfigError(f"JSON inválido em {path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ConfigError("config.json deve ser um objeto JSON")
+    return notification_config(raw.get("notifications"))
 
 
 def _parse_classes(value, where: str) -> tuple[int, ...]:
@@ -216,6 +318,7 @@ def _detection_config(raw) -> DetectionConfig:
             value.get("crop_refresh_seconds"), 20, "detection.crop_refresh_seconds"
         ),
         crop_faces=_as_bool(value.get("crop_faces"), True, "detection.crop_faces"),
+        motion_gate=_as_bool(value.get("motion_gate"), True, "detection.motion_gate"),
     )
 
 

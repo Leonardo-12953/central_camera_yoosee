@@ -55,6 +55,13 @@
 </div>
 {% endif %}
 
+{% if live_viewer_enabled %}
+<div class="disk-box" id="live-status" role="status"
+     data-status-url="{{ url_for('live_viewer_proxy', subpath='api/detections') }}">
+    <span><strong>Ao vivo:</strong> <span id="live-status-text">verificando…</span></span>
+</div>
+{% endif %}
+
 {% if not root_configured %}
 <div class="alert alert-info" role="alert">
     <strong>Primeiro passo:</strong> escolha a pasta onde as câmeras salvam os
