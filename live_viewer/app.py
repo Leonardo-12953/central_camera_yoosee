@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import logging
@@ -30,17 +31,22 @@ from camera_manager import (
     CameraManager,
     CameraSpec,
     ConfigError,
+    NotificationConfig,
     load_config,
+    load_notification_config,
     load_secrets,
+    notification_config,
 )
 from camera_store import (
     add_camera as store_add_camera,
     remove_camera as store_remove_camera,
     rename_camera as store_rename_camera,
     update_camera as store_update_camera,
+    update_camera_detection as store_update_camera_detection,
 )
 from logging_utils import setup_logging
 from vision.detection_manager import DetectionManager
+from vision.notifier import Notifier
 
 def _code_dir() -> Path:
     """Diretório dos recursos empacotados (templates, static, ...)."""
@@ -72,6 +78,23 @@ CODE_DIR = _code_dir()
 DATA_DIR = _default_data_dir(CODE_DIR)
 BASE_DIR = CODE_DIR
 LOGGER = logging.getLogger("viewer")
+
+# Estáticos referenciados pelo index.html. O hash entra em `?v=` para que o
+# navegador baixe a versão nova assim que um arquivo mudar (sem Ctrl+F5).
+_ASSET_FILES = ("style.css", "player.js", "cameras.js", "hls.min.js", "favicon.ico")
+
+
+def _asset_version() -> str:
+    """Hash curto dos estáticos; muda quando tamanho ou mtime mudam."""
+    digest = hashlib.sha1()
+    for name in _ASSET_FILES:
+        path = CODE_DIR / "static" / name
+        try:
+            stat = path.stat()
+            digest.update(f"{name}:{stat.st_size}:{stat.st_mtime_ns}".encode("ascii"))
+        except OSError:
+            digest.update(name.encode("ascii"))
+    return digest.hexdigest()[:10]
 
 
 _PREFIX_RE = re.compile(r"^/[A-Za-z0-9._~\-/]+$")
@@ -122,9 +145,14 @@ def _camera_card_template() -> str:
     return _CARD_TEMPLATE_CACHE
 
 
-def _camera_card(spec: CameraSpec, base_path: str = "") -> str:
+def _camera_card(spec: CameraSpec, base_path: str = "",
+                 detection_state: dict | None = None) -> str:
     base_path = (base_path or "").rstrip("/")
     hls = f"{base_path}/streams/{quote(spec.id)}/stream.m3u8"
+    if detection_state is not None and "enabled" in detection_state:
+        ai_enabled = bool(detection_state.get("enabled"))
+    else:
+        ai_enabled = spec.detection_enabled is not False
     values = {
         "{{CAMERA_ID}}": html.escape(spec.id, quote=True),
         "{{CAMERA_NAME}}": html.escape(spec.name),
@@ -132,6 +160,13 @@ def _camera_card(spec: CameraSpec, base_path: str = "") -> str:
         "{{RTSP}}": html.escape(spec.safe_url()),
         "{{TRANSPORT}}": html.escape(spec.transport.upper()),
         "{{BASE_PATH}}": html.escape(base_path, quote=True),
+        "{{AI_ENABLED}}": "true" if ai_enabled else "false",
+        "{{AI_CLASS}}": "" if ai_enabled else " off",
+        "{{AI_LABEL}}": "IA ligada" if ai_enabled else "IA desligada",
+        "{{AI_ACTION}}": (
+            "Desligar a detecção de IA nesta câmera"
+            if ai_enabled else "Ligar a detecção de IA nesta câmera"
+        ),
     }
     body = _camera_card_template()
     for placeholder, value in values.items():
@@ -173,6 +208,15 @@ class ViewerServer(ThreadingHTTPServer):
                 self.camera_specs[index] = spec
                 break
         self.secrets[spec.secret] = password
+        if self.detection is not None:
+            self.detection.add_camera(spec)
+
+    def update_camera_detection(self, spec: CameraSpec) -> None:
+        """Aplica só o liga/desliga da IA, sem reiniciar o stream."""
+        for index, item in enumerate(self.camera_specs):
+            if item.id == spec.id:
+                self.camera_specs[index] = spec
+                break
         if self.detection is not None:
             self.detection.add_camera(spec)
 
@@ -297,6 +341,8 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 })
             if path == "/api/detection/config":
                 return self._get_detection_config()
+            if path == "/api/notifications/config":
+                return self._get_notifications_config()
             if path == "/api/detections":
                 return self._json(200, self.server.detection.status() if self.server.detection else {"enabled": False, "cameras": []})
             if path.startswith("/api/detections/"):
@@ -341,6 +387,10 @@ class ViewerHandler(BaseHTTPRequestHandler):
             return self._add_camera()
         if path == "/api/detection/config":
             return self._update_detection_config()
+        if path == "/api/notifications/config":
+            return self._update_notifications_config()
+        if path == "/api/notifications/test":
+            return self._test_notifications()
         parts = [p for p in path.split("/") if p]
         if len(parts) == 4 and parts[:2] == ["api", "cameras"] and parts[3] == "restart":
             cam_id = parts[2]
@@ -352,6 +402,8 @@ class ViewerHandler(BaseHTTPRequestHandler):
             return self._rename_camera(parts[2])
         if len(parts) == 4 and parts[:2] == ["api", "cameras"] and parts[3] == "update":
             return self._update_camera(parts[2])
+        if len(parts) == 4 and parts[:2] == ["api", "cameras"] and parts[3] == "detection":
+            return self._set_camera_detection(parts[2])
         if len(parts) == 4 and parts[:2] == ["api", "cameras"] and parts[3] == "remove":
             return self._remove_camera(parts[2])
         return self._json(404, {"ok": False, "error": "rota não encontrada"})
@@ -366,6 +418,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 "crop_refresh_seconds": int(getattr(cfg, "crop_refresh_seconds", 20)),
                 "crop_queue_size": int(cfg.crop_queue_size),
                 "crop_faces": bool(getattr(cfg, "crop_faces", True)),
+                "motion_gate": bool(getattr(cfg, "motion_gate", True)),
                 "max_width": int(cfg.max_width),
                 "face_confidence": float(cfg.face_confidence),
                 "fps": float(cfg.fps),
@@ -406,6 +459,9 @@ class ViewerHandler(BaseHTTPRequestHandler):
         if "crop_faces" in payload:
             updates["crop_faces"] = bool(payload.get("crop_faces"))
 
+        if "motion_gate" in payload:
+            updates["motion_gate"] = bool(payload.get("motion_gate"))
+
         if not updates:
             return self._json(400, {"ok": False, "error": "Nenhuma configuração válida informada."})
 
@@ -432,6 +488,146 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, "saved": True, "applied": False, "warning": str(exc)})
 
         return self._get_detection_config()
+
+    def _notification_settings(self) -> dict:
+        cfg = (
+            self.server.detection.notifications
+            if self.server.detection is not None
+            else NotificationConfig()
+        )
+        return {
+            "enabled": bool(cfg.enabled),
+            "webhook_url": cfg.webhook_url,
+            "ntfy_topic": cfg.ntfy_topic,
+            "ntfy_server": cfg.ntfy_server,
+            "telegram_bot_token": cfg.telegram_bot_token,
+            "telegram_chat_id": cfg.telegram_chat_id,
+            "public_url": cfg.public_url,
+            "timeout_seconds": int(cfg.timeout_seconds),
+        }
+
+    def _get_notifications_config(self) -> None:
+        return self._json(200, {"ok": True, "config": self._notification_settings()})
+
+    def _update_notifications_config(self) -> None:
+        payload = self._read_json_body()
+        if payload is None:
+            return
+        if not isinstance(payload, dict):
+            return self._json(400, {"ok": False, "error": "Dados inválidos."})
+
+        config_path = getattr(self.server, "config_path", None)
+        if config_path is None:
+            return self._json(500, {"ok": False, "error": "Configuração indisponível."})
+
+        allowed = {
+            "enabled", "webhook_url", "ntfy_topic", "ntfy_server",
+            "telegram_bot_token", "telegram_chat_id", "public_url",
+            "timeout_seconds",
+        }
+        current = self._notification_settings()
+        for key in allowed:
+            if key in payload:
+                current[key] = payload[key]
+        try:
+            settings = notification_config(current)
+        except ConfigError as exc:
+            return self._json(400, {"ok": False, "error": str(exc)})
+
+        try:
+            raw = json.loads(config_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raw = {}
+            raw["notifications"] = {
+                "enabled": settings.enabled,
+                "webhook_url": settings.webhook_url,
+                "ntfy_topic": settings.ntfy_topic,
+                "ntfy_server": settings.ntfy_server,
+                "telegram_bot_token": settings.telegram_bot_token,
+                "telegram_chat_id": settings.telegram_chat_id,
+                "public_url": settings.public_url,
+                "timeout_seconds": settings.timeout_seconds,
+            }
+            config_path.write_text(
+                json.dumps(raw, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            # O arquivo pode conter tokens de webhook/Telegram; restringe a
+            # leitura ao dono sempre que os alertas são reconfigurados.
+            try:
+                config_path.chmod(0o600)
+            except OSError:
+                pass
+        except (OSError, json.JSONDecodeError) as exc:
+            return self._json(500, {"ok": False, "error": f"Não foi possível salvar: {exc}"})
+
+        if self.server.detection is not None:
+            self.server.detection.update_notifications(settings)
+        channels = [
+            name
+            for name, value in (
+                ("webhook", settings.webhook_url),
+                ("ntfy", settings.ntfy_topic),
+                (
+                    "telegram",
+                    settings.telegram_bot_token and settings.telegram_chat_id,
+                ),
+            )
+            if value
+        ]
+        LOGGER.info(
+            "[notificações] configuração atualizada (ativa=%s, canais=%s)",
+            "sim" if settings.enabled else "não",
+            ", ".join(channels) or "nenhum",
+        )
+        return self._json(200, {"ok": True, "config": self._notification_settings()})
+
+    def _test_notifications(self) -> None:
+        """Dispara um alerta de teste com os valores atuais do formulário."""
+        payload = self._read_json_body()
+        if payload is None:
+            return
+        if not isinstance(payload, dict):
+            return self._json(400, {"ok": False, "error": "Dados inválidos."})
+
+        allowed = {
+            "enabled", "webhook_url", "ntfy_topic", "ntfy_server",
+            "telegram_bot_token", "telegram_chat_id", "public_url",
+            "timeout_seconds",
+        }
+        current = self._notification_settings()
+        for key in allowed:
+            if key in payload:
+                current[key] = payload[key]
+        try:
+            settings = notification_config(current)
+        except ConfigError as exc:
+            return self._json(400, {"ok": False, "error": str(exc)})
+
+        has_target = bool(
+            settings.webhook_url
+            or settings.ntfy_topic
+            or (settings.telegram_bot_token and settings.telegram_chat_id)
+        )
+        if not has_target:
+            return self._json(
+                400,
+                {
+                    "ok": False,
+                    "error": "Preencha ao menos um canal antes de enviar o teste.",
+                },
+            )
+
+        results = Notifier(settings, LOGGER).send_test(settings)
+        failed = [
+            name for name, result in results.items() if not result.get("ok")
+        ]
+        LOGGER.info(
+            "[notificações] teste enviado para %d canal(is), %d falha(s)",
+            len(results),
+            len(failed),
+        )
+        return self._json(200, {"ok": not failed, "results": results})
 
     def _request_hosts(self) -> set[str]:
         hosts: set[str] = set()
@@ -673,6 +869,100 @@ class ViewerHandler(BaseHTTPRequestHandler):
             "restarted": True,
         })
 
+    def _set_camera_detection(self, camera_id: str) -> None:
+        """Liga/desliga a detecção de IA apenas nesta câmera.
+
+        Diferente de /update, não reinicia o stream: o supervisor continua
+        servindo o vídeo enquanto o worker de visão daquela câmera é parado
+        (ou religado) na hora.
+        """
+        payload = self._read_json_body()
+        if payload is None:
+            return
+        if "enabled" not in payload:
+            return self._json(
+                400,
+                {"ok": False, "error": "Informe enabled (true, false ou null)."},
+            )
+        raw = payload.get("enabled")
+        if raw is None:
+            enabled = None
+        elif isinstance(raw, bool):
+            enabled = raw
+        elif isinstance(raw, (int, str)):
+            text = str(raw).strip().lower()
+            if text in {"inherit", "null", ""}:
+                enabled = None
+            elif text in {"true", "1", "yes", "on"}:
+                enabled = True
+            elif text in {"false", "0", "no", "off"}:
+                enabled = False
+            else:
+                return self._json(
+                    400, {"ok": False, "error": "Valor inválido para enabled."}
+                )
+        else:
+            return self._json(
+                400, {"ok": False, "error": "Valor inválido para enabled."}
+            )
+
+        config_path = getattr(self.server, "config_path", None)
+        if config_path is None:
+            return self._json(
+                500, {"ok": False, "error": "Configuração indisponível."}
+            )
+        if camera_id not in self.server.camera_ids:
+            return self._json(
+                404, {"ok": False, "error": "Câmera não encontrada."}
+            )
+
+        try:
+            spec = store_update_camera_detection(
+                config_path, camera_id, enabled
+            )
+        except ConfigError as exc:
+            return self._json(400, {"ok": False, "error": str(exc)})
+        except Exception:  # noqa: BLE001
+            LOGGER.exception(
+                "falha inesperada ao alterar a detecção da câmera %s", camera_id
+            )
+            return self._json(
+                500,
+                {
+                    "ok": False,
+                    "error": "Não foi possível alterar a IA. Veja o log.",
+                },
+            )
+
+        self.server.update_camera_detection(spec)
+        state = (
+            self.server.detection.camera_state(camera_id)
+            if self.server.detection is not None else None
+        )
+        effective = (
+            bool(state.get("enabled")) if state is not None
+            else spec.detection_enabled is not False
+        )
+        global_enabled = bool(
+            self.server.detection.config.enabled
+            if self.server.detection is not None else False
+        )
+        LOGGER.info(
+            "detecção de IA da câmera %s: %s (efetiva=%s)",
+            camera_id,
+            "herdar" if enabled is None else ("ligada" if enabled else "desligada"),
+            "sim" if effective else "não",
+        )
+        self._json(200, {
+            "ok": True,
+            "camera": {
+                "id": camera_id,
+                "detection_enabled": spec.detection_enabled,
+            },
+            "enabled": effective,
+            "global_enabled": global_enabled,
+        })
+
     def _remove_camera(self, camera_id: str) -> None:
         config_path = getattr(self.server, "config_path", None)
         secrets_path = getattr(self.server, "secrets_path", None)
@@ -706,7 +996,17 @@ class ViewerHandler(BaseHTTPRequestHandler):
     def _serve_index(self) -> None:
         template = (CODE_DIR / "templates" / "index.html").read_text(encoding="utf-8")
         base_path = self._render_prefix()
-        cards = "\n".join(_camera_card(spec, base_path) for spec in self.server.camera_specs)
+        states: dict[str, dict] = {}
+        if self.server.detection is not None:
+            states = {
+                item.get("camera_id"): item
+                for item in self.server.detection.status().get("cameras", [])
+                if item.get("camera_id")
+            }
+        cards = "\n".join(
+            _camera_card(spec, base_path, states.get(spec.id))
+            for spec in self.server.camera_specs
+        )
         if not cards:
             cards = (
                 '<section class="empty-state">'
@@ -721,6 +1021,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
         body = template.replace("{{CAMERA_CARDS}}", cards)
         body = body.replace("{{BASE_PATH}}", html.escape(base_path, quote=True))
         body = body.replace("{{BACK_LINK}}", _back_link(self._forwarded_prefix()))
+        body = body.replace("{{ASSET_VERSION}}", _asset_version())
         self._html(body)
 
     def _serve_static(self, path: str) -> None:
@@ -734,8 +1035,11 @@ class ViewerHandler(BaseHTTPRequestHandler):
             data = target.read_bytes()
         except OSError:
             return self._not_found()
-        self._send(200, data, content_type,
-                   {"Cache-Control": "public, max-age=3600"})
+        # URLs com ?v=<hash> podem ficar em cache por muito tempo; sem versão,
+        # revalida sempre para não servir JS/CSS antigo após uma atualização.
+        versioned = bool(parse_qs(urlsplit(self.path).query).get("v"))
+        cache = "public, max-age=31536000, immutable" if versioned else "no-cache"
+        self._send(200, data, content_type, {"Cache-Control": cache})
 
     def _serve_event_snapshot(self, path: str) -> None:
         parts = [p for p in path.split("/") if p]
@@ -886,6 +1190,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         secrets = load_secrets(secrets_path, bootstrap)
         server_cfg, hls_cfg, detection_cfg, cameras = load_config(config_path)
+        notifications_cfg = load_notification_config(config_path)
     except ConfigError as exc:
         print(f"erro de configuração: {exc}", file=sys.stderr)
         return 2
@@ -904,7 +1209,10 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         manager = CameraManager(cameras, secrets, hls_cfg, DATA_DIR, LOGGER, redact, server_cfg.base_path)
-        detection = DetectionManager(detection_cfg, cameras, DATA_DIR, LOGGER, server_cfg.base_path)
+        detection = DetectionManager(
+            detection_cfg, cameras, DATA_DIR, LOGGER, server_cfg.base_path,
+            notifications=notifications_cfg,
+        )
     except ConfigError as exc:
         print(f"erro de configuração: {exc}", file=sys.stderr)
         lock_handle.close()

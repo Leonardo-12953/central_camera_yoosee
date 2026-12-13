@@ -7,6 +7,7 @@ from PyInstaller.utils.hooks import collect_all, collect_submodules
 import os
 
 project_dir = Path(SPECPATH)
+icon_file = project_dir / "static" / "favicon.ico"
 
 # Templates e assets ficam dentro de _internal (onedir). O runtime não extrai
 # nada para %TEMP%, então não sobram pastas _MEI após fechar o programa.
@@ -102,6 +103,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon=str(icon_file) if icon_file.is_file() else None,
 )
 
 coll = COLLECT(

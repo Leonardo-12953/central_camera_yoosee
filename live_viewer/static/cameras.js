@@ -534,6 +534,8 @@
         setVal("face_confidence", cfg.face_confidence ?? 0.65);
         const cropFaces = aiForm.elements["crop_faces"];
         if (cropFaces) cropFaces.checked = cfg.crop_faces !== false;
+        const motionGate = aiForm.elements["motion_gate"];
+        if (motionGate) motionGate.checked = cfg.motion_gate !== false;
       } catch (_) {
         // abre mesmo assim com defaults
       } finally {
@@ -560,6 +562,7 @@
         max_width: Number(data.get("max_width")),
         face_confidence: Number(data.get("face_confidence")),
         crop_faces: !!aiForm.elements["crop_faces"]?.checked,
+        motion_gate: !!aiForm.elements["motion_gate"]?.checked,
       };
       aiSubmit.disabled = true;
       aiSubmit.textContent = "Salvando…";
@@ -582,5 +585,171 @@
         aiSubmit.textContent = "Salvar ajustes";
       }
     });
+  }
+
+  // ------------------------------------------------------------ notificações
+  const notifyBtn = document.getElementById("notifications-btn");
+  const notifyDialog = document.getElementById("notifications-dialog");
+  const notifyForm = document.getElementById("notifications-form");
+  const notifyError = document.getElementById("notifications-error");
+  const notifySubmit = document.getElementById("notifications-submit");
+  const notifyTest = document.getElementById("notifications-test");
+  const notifyTestResult = document.getElementById("notifications-test-result");
+
+  if (notifyBtn && notifyDialog && notifyForm && notifySubmit) {
+    function showNotifyError(message) {
+      if (!notifyError) return;
+      notifyError.textContent = message;
+      notifyError.hidden = false;
+    }
+    function clearNotifyError() {
+      if (!notifyError) return;
+      notifyError.textContent = "";
+      notifyError.hidden = true;
+    }
+    function showNotifyTestResult(message, ok) {
+      if (!notifyTestResult) return;
+      notifyTestResult.textContent = message;
+      notifyTestResult.hidden = false;
+      notifyTestResult.classList.toggle("form-success", ok);
+      notifyTestResult.classList.toggle("form-error", !ok);
+    }
+    function clearNotifyTestResult() {
+      if (!notifyTestResult) return;
+      notifyTestResult.textContent = "";
+      notifyTestResult.hidden = true;
+      notifyTestResult.classList.remove("form-success", "form-error");
+    }
+    function closeNotify() {
+      clearNotifyError();
+      clearNotifyTestResult();
+      if (typeof notifyDialog.close === "function" && notifyDialog.open) notifyDialog.close();
+      else notifyDialog.removeAttribute("open");
+    }
+    function notifyVal(name, value) {
+      const field = notifyForm.elements[name];
+      if (field && value !== undefined && value !== null) field.value = String(value);
+    }
+    function collectNotifyPayload() {
+      const data = new FormData(notifyForm);
+      return {
+        enabled: !!notifyForm.elements["enabled"]?.checked,
+        webhook_url: String(data.get("webhook_url") || "").trim(),
+        ntfy_topic: String(data.get("ntfy_topic") || "").trim(),
+        ntfy_server: String(data.get("ntfy_server") || "").trim() || "https://ntfy.sh",
+        telegram_bot_token: String(data.get("telegram_bot_token") || "").trim(),
+        telegram_chat_id: String(data.get("telegram_chat_id") || "").trim(),
+        public_url: String(data.get("public_url") || "").trim(),
+      };
+    }
+
+    notifyBtn.addEventListener("click", async () => {
+      clearNotifyError();
+      clearNotifyTestResult();
+      notifySubmit.disabled = true;
+      try {
+        const resp = await fetch(apiUrl("/api/notifications/config"), { cache: "no-store" });
+        const data = await resp.json().catch(() => ({}));
+        const cfg = (data && data.config) || {};
+        notifyVal("webhook_url", cfg.webhook_url || "");
+        notifyVal("ntfy_topic", cfg.ntfy_topic || "");
+        notifyVal("ntfy_server", cfg.ntfy_server || "https://ntfy.sh");
+        notifyVal("telegram_bot_token", cfg.telegram_bot_token || "");
+        notifyVal("telegram_chat_id", cfg.telegram_chat_id || "");
+        notifyVal("public_url", cfg.public_url || "");
+        const enabled = notifyForm.elements["enabled"];
+        if (enabled) enabled.checked = cfg.enabled === true;
+      } catch (_) {
+        // abre mesmo assim com os valores já exibidos
+      } finally {
+        notifySubmit.disabled = false;
+      }
+      if (typeof notifyDialog.showModal === "function") notifyDialog.showModal();
+      else notifyDialog.setAttribute("open", "");
+    });
+
+    notifyDialog.querySelectorAll("[data-notify-close]").forEach((btn) => {
+      btn.addEventListener("click", closeNotify);
+    });
+    notifyDialog.addEventListener("click", (event) => {
+      if (event.target === notifyDialog) closeNotify();
+    });
+
+    notifyForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      clearNotifyError();
+      clearNotifyTestResult();
+      const payload = collectNotifyPayload();
+      notifySubmit.disabled = true;
+      notifySubmit.textContent = "Salvando…";
+      try {
+        const resp = await fetch(apiUrl("/api/notifications/config"), {
+          method: "POST",
+          headers: withCsrf({ "Content-Type": "application/json" }),
+          body: JSON.stringify(payload),
+        });
+        const result = await resp.json().catch(() => ({}));
+        if (!resp.ok || !result.ok) {
+          showNotifyError(result.error || `Não foi possível salvar (HTTP ${resp.status}).`);
+          return;
+        }
+        closeNotify();
+      } catch (_) {
+        showNotifyError("Não foi possível contatar o servidor do visualizador.");
+      } finally {
+        notifySubmit.disabled = false;
+        notifySubmit.textContent = "Salvar notificações";
+      }
+    });
+
+    if (notifyTest) {
+      notifyTest.addEventListener("click", async () => {
+        clearNotifyError();
+        clearNotifyTestResult();
+        const payload = collectNotifyPayload();
+        const originalText = notifyTest.textContent;
+        notifyTest.disabled = true;
+        notifyTest.textContent = "Enviando…";
+        try {
+          const resp = await fetch(apiUrl("/api/notifications/test"), {
+            method: "POST",
+            headers: withCsrf({ "Content-Type": "application/json" }),
+            body: JSON.stringify(payload),
+          });
+          const result = await resp.json().catch(() => ({}));
+          if (!resp.ok) {
+            showNotifyError(result.error || `Não foi possível testar (HTTP ${resp.status}).`);
+            return;
+          }
+          const labels = { webhook: "Webhook", ntfy: "ntfy", telegram: "Telegram" };
+          const sent = [];
+          const failures = [];
+          Object.entries(result.results || {}).forEach(([name, info]) => {
+            const label = labels[name] || name;
+            if (info && info.ok) {
+              sent.push(label);
+            } else {
+              failures.push(label + ": " + ((info && info.error) || "falhou"));
+            }
+          });
+          if (failures.length) {
+            const parts = [];
+            if (sent.length) parts.push("Enviado: " + sent.join(", ") + ".");
+            parts.push("Falhou em " + failures.join("; "));
+            showNotifyTestResult(parts.join(" "), false);
+          } else {
+            showNotifyTestResult(
+              "Teste enviado com sucesso: " + sent.join(", ") + ".",
+              true
+            );
+          }
+        } catch (_) {
+          showNotifyError("Não foi possível contatar o servidor do visualizador.");
+        } finally {
+          notifyTest.disabled = false;
+          notifyTest.textContent = originalText;
+        }
+      });
+    }
   }
 })();

@@ -26,6 +26,9 @@ central_cameras.log*
 # Pacotes de build
 *.zip
 
+# Ferramentas
+.ruff_cache/
+
 # Build dos executáveis
 .build-venv/
 build/

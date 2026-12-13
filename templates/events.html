@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+
+{% block title %}Eventos · LYSec Play{% endblock %}
+
+{% block content %}
+<div class="page-head">
+    <div>
+        <h1>Eventos de detecção</h1>
+        <p class="subtitle">
+            Pessoas identificadas pela IA, com o snapshot do momento. Os
+            alertas podem ser enviados por webhook, ntfy ou Telegram.
+        </p>
+    </div>
+    <button type="button" class="btn" id="events-refresh">Atualizar</button>
+</div>
+
+{% if not live_viewer_enabled %}
+<div class="alert alert-warning" role="alert">
+    O LYSec Play | Live Viewer está desativado nas configurações; os
+    eventos ficam indisponíveis até ele ser reativado.
+</div>
+{% endif %}
+
+<div class="card section">
+    <div class="events-toolbar">
+        <div class="field">
+            <label for="events-camera">Câmera</label>
+            <select id="events-camera">
+                <option value="">Todas as câmeras</option>
+            </select>
+        </div>
+        <p class="hint" id="events-count"></p>
+    </div>
+
+    <p class="subtitle" id="events-status" role="status" aria-live="polite">
+        Carregando eventos…
+    </p>
+
+    <div class="event-grid" id="events-grid" hidden></div>
+
+    <p class="hint" id="events-hint" hidden>
+        Os eventos mais recentes aparecem primeiro. A página atualiza
+        automaticamente a cada 20 segundos.
+    </p>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='events.js') }}?v={{ app_version }}"></script>
+{% endblock %}

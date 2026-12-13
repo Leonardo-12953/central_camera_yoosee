@@ -2657,6 +2657,13 @@ def cameras() -> str:
     )
 
 
+@app.route("/eventos")
+def events_page() -> str:
+    """Eventos de detecção do Live Viewer, com snapshots e filtro por câmera."""
+
+    return render_template("events.html")
+
+
 @app.route("/camera/<folder_name>")
 def view_camera(folder_name: str) -> str:
     config = load_config()
@@ -3278,6 +3285,7 @@ def _proxy_live_viewer(subpath: str = "") -> Response:
                 "<style>"
                 "#add-camera-btn,#ai-settings-btn,"
                 ".settings-gear,"
+                ".ai-toggle,"
                 '[data-role="rename"],'
                 '[data-role="remove"],'
                 '[data-role="retry"]'
@@ -3323,14 +3331,18 @@ def live_viewer_proxy(subpath: str) -> Response:
                     "Apenas o administrador pode alterar as câmeras ao vivo."
                 ),
             )
-        # A ficha completa da câmera inclui a senha salva; só o administrador
-        # pode consultá-la (o player usa /api/status, que não expõe segredo).
-        if re.fullmatch(r"api/cameras/[^/]+/?", subpath.strip("/")):
+        # A ficha completa da câmera inclui a senha salva e as configurações
+        # de IA/notificação podem conter tokens; só o administrador pode vê-las
+        # (o player usa /api/status, que não expõe segredo).
+        if re.fullmatch(
+            r"api/(?:cameras/[^/]+|detection/config|notifications/config)/?",
+            subpath.strip("/"),
+        ):
             abort(
                 403,
                 description=(
                     "Apenas o administrador pode ver as configurações "
-                    "das câmeras."
+                    "das câmeras, da IA e das notificações."
                 ),
             )
     return _proxy_live_viewer(subpath)
@@ -3341,6 +3353,10 @@ def _find_available_port(host: str, preferred: int, attempts: int = 20) -> int:
 
     for port in range(preferred, min(65535, preferred + attempts) + 1):
         with socket.socket(family, socket.SOCK_STREAM) as probe:
+            # Um restart imediato deixa conexões em TIME_WAIT na porta antiga.
+            # Sem SO_REUSEADDR o teste considera a porta ocupada e o painel
+            # sobe em 5001 sem necessidade.
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 probe.bind((host, port))
             except OSError:
