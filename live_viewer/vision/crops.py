@@ -7,6 +7,7 @@ para `live_viewer/models/`; a placa usa uma heurística local, sem modelo extra.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import shutil
 import threading
@@ -18,6 +19,14 @@ DEFAULT_FACE_MODEL_URL = (
     "https://github.com/opencv/opencv_zoo/raw/main/models/"
     "face_detection_yunet/face_detection_yunet_2023mar.onnx"
 )
+# Recorte 4:5 com folga de 50% ao redor do rosto (entre 40% e 60%).
+FACE_CROP_ASPECT = 4 / 5
+FACE_CROP_PADDING = 0.50
+# Fallback quando o YuNet não acha rosto: parte superior da pessoa, com
+# margem generosa (topo +15% da altura, largura ~1.9x, até ~65% da altura).
+FALLBACK_CROP_PADDING = 0.45
+FALLBACK_TOP = 0.15
+FALLBACK_BOTTOM = 0.65
 
 
 def ensure_model(path: Path, url: str, logger: logging.Logger) -> Path:
@@ -48,14 +57,21 @@ class FaceCropper:
     diferentes intercalavam ``setInputSize``/``detect`` e o OpenCV recusava o
     frame ("Size does not match"), derrubando a captura de rosto de forma
     aleatória.
+
+    A busca acontece só na parte superior da caixa da pessoa (cabeça/torso),
+    ampliada até ``TARGET_SIZE`` no menor lado. Não há piso artificial de
+    tamanho: rostos pequenos (longe/IR) continuam válidos; a escolha do melhor
+    frame da janela de coleta prioriza rosto encontrado, tamanho, confiança e
+    nitidez.
     """
 
-    # Abaixo disso o rosto é pequeno demais para virar uma miniatura nítida:
-    # ampliar só produz borrão. O piso é proporcional à altura do frame.
-    MIN_FACE_RATIO = 0.04
-    MIN_FACE_PIXELS = 24.0
+    TARGET_SIZE = 320
     # Limite de ampliação usada só para *detectar* rostos pequenos.
     MAX_UPSCALE = 6.0
+    MAX_INPUT_SIDE = 1280.0
+    # Só a parte superior da pessoa interessa para achar o rosto; evita
+    # gastar CPU/ampliar pernas e roupa.
+    UPPER_ROI_RATIO = 0.65
 
     def __init__(self, model_path: Path, model_url: str,
                  confidence: float, logger: logging.Logger):
@@ -79,7 +95,7 @@ class FaceCropper:
         if self.detector is None or image is None or getattr(image, "size", 0) == 0:
             return []
         height, width = image.shape[:2]
-        if width < 32 or height < 32:
+        if width < 16 or height < 16:
             return []
         with self._lock:
             try:
@@ -106,12 +122,12 @@ class FaceCropper:
         return self._detect_array(frame)
 
     def detect_in_box(self, frame, box, margin: float = 0.12):
-        """Detecta o melhor rosto dentro da caixa de uma pessoa.
+        """Detecta o melhor rosto na parte superior da caixa da pessoa.
 
         Em vez de procurar rostos no frame inteiro (onde pessoas afastadas
-        viram poucos pixels), recorta a pessoa, amplia e só então roda o
-        YuNet. As coordenadas retornadas ficam no espaço do frame original e
-        rostos pequenos demais para uma miniatura nítida são descartados.
+        viram poucos pixels), recorta a pessoa com uma pequena margem, limita à
+        região superior (65%) e amplia antes do YuNet. As coordenadas
+        retornadas ficam no espaço do frame original.
         """
         import cv2
 
@@ -136,17 +152,22 @@ class FaceCropper:
             return None
 
         region = frame[y1:y2, x1:x2]
-        cw, ch = x2 - x1, y2 - y1
+        upper_h = max(16, int(round(region.shape[0] * self.UPPER_ROI_RATIO)))
+        region = region[:upper_h]
+        rh, rw = region.shape[:2]
         scale = 1.0
-        shortest, longest = min(cw, ch), max(cw, ch)
-        if shortest < 320:
+        if min(rw, rh) < self.TARGET_SIZE:
             # não estoura memória/tempo em caixas muito alongadas
-            scale = min(self.MAX_UPSCALE, 320.0 / shortest, 1280.0 / longest)
+            scale = min(
+                self.MAX_UPSCALE,
+                self.TARGET_SIZE / min(rw, rh),
+                self.MAX_INPUT_SIDE / max(rw, rh),
+            )
             scale = max(1.0, scale)
         if scale > 1.01:
             region = cv2.resize(
                 region,
-                (int(cw * scale), int(ch * scale)),
+                (max(1, int(rw * scale)), max(1, int(rh * scale))),
                 interpolation=cv2.INTER_LINEAR,
             )
 
@@ -154,16 +175,12 @@ class FaceCropper:
         if not faces:
             return None
 
-        min_px = max(self.MIN_FACE_PIXELS, height * self.MIN_FACE_RATIO)
         bx1, by1 = x - margin_x, y - margin_y
         bx2, by2 = x + w + margin_x, y + h + margin_y
         best = None
         for fx, fy, fw, fh, score in faces:
             ax, ay = x1 + fx / scale, y1 + fy / scale
             aw, ah = fw / scale, fh / scale
-            # miniatura nítida exige um mínimo nos dois eixos
-            if min(aw, ah) < min_px:
-                continue
             cx, cy = ax + aw / 2.0, ay + ah / 2.0
             if not (bx1 <= cx <= bx2 and by1 <= cy <= by2):
                 continue
@@ -176,8 +193,6 @@ class FaceCropper:
 
 def crop_with_padding(frame, box, pad_x: float = 0.25, pad_y: float = 0.30):
     """Recorta `box` com uma margem proporcional; devolve None se vazio."""
-    import numpy as np
-
     x, y, w, h = (float(value) for value in box[:4])
     if w <= 1 or h <= 1:
         return None
@@ -190,6 +205,141 @@ def crop_with_padding(frame, box, pad_x: float = 0.25, pad_y: float = 0.30):
     if x2 <= x1 or y2 <= y1:
         return None
     crop = frame[y1:y2, x1:x2]
+    return crop if crop.size else None
+
+
+def _fit_aspect_size(cw: float, ch: float, aspect: float,
+                     width: int, height: int) -> tuple[float, float]:
+    """Ajusta (cw, ch) para a proporção pedida sem passar do frame."""
+    if cw / ch > aspect:
+        ch = cw / aspect
+    else:
+        cw = ch * aspect
+    if cw > width:
+        cw = float(width)
+        ch = cw / aspect
+    if ch > height:
+        ch = float(height)
+        cw = ch * aspect
+    return cw, ch
+
+
+def face_crop_box(frame_shape, face, padding: float = FACE_CROP_PADDING,
+                  aspect: float = FACE_CROP_ASPECT):
+    """Caixa 4:5 que contém o rosto inteiro com padding (padrão 50%).
+
+    O tamanho é calculado a partir do rosto e depois deslocado para dentro do
+    frame, sem nunca cortar o rosto mesmo quando ele está perto da borda.
+    Devolve ``(x, y, w, h)`` em pixels inteiros ou ``None``.
+    """
+    height, width = frame_shape[:2]
+    try:
+        fx, fy, fw, fh = (float(value) for value in face[:4])
+    except (TypeError, ValueError, IndexError):
+        return None
+    if width < 2 or height < 2 or fw <= 1 or fh <= 1:
+        return None
+    pad = max(0.0, float(padding))
+    base_w = fw * (1.0 + 2.0 * pad)
+    base_h = fh * (1.0 + 2.0 * pad)
+    cw, ch = _fit_aspect_size(base_w, base_h, aspect, width, height)
+    if cw < 1.0 or ch < 1.0:
+        return None
+
+    fx1 = max(0.0, fx)
+    fy1 = max(0.0, fy)
+    fx2 = min(float(width), fx + fw)
+    fy2 = min(float(height), fy + fh)
+    cx, cy = fx + fw / 2.0, fy + fh / 2.0
+    x1 = cx - cw / 2.0
+    y1 = cy - ch / 2.0
+    x1 = max(0.0, min(x1, width - cw))
+    y1 = max(0.0, min(y1, height - ch))
+    # Garante que o retângulo do rosto fique inteiro dentro do crop.
+    if fx1 < x1:
+        x1 = max(0.0, min(fx1, width - cw))
+    if fx2 > x1 + cw:
+        x1 = max(0.0, min(fx2 - cw, width - cw))
+    if fy1 < y1:
+        y1 = max(0.0, min(fy1, height - ch))
+    if fy2 > y1 + ch:
+        y1 = max(0.0, min(fy2 - ch, height - ch))
+
+    ix1 = max(0, int(math.floor(x1)))
+    iy1 = max(0, int(math.floor(y1)))
+    ix2 = min(width, int(math.ceil(x1 + cw)))
+    iy2 = min(height, int(math.ceil(y1 + ch)))
+    # Arredondar para fora pode comer 1 px do rosto; expande se preciso.
+    if int(math.floor(fx1)) < ix1:
+        ix1 = max(0, int(math.floor(fx1)))
+    if int(math.floor(fy1)) < iy1:
+        iy1 = max(0, int(math.floor(fy1)))
+    if int(math.ceil(fx2)) > ix2:
+        ix2 = min(width, int(math.ceil(fx2)))
+    if int(math.ceil(fy2)) > iy2:
+        iy2 = min(height, int(math.ceil(fy2)))
+    if ix2 - ix1 < 2 or iy2 - iy1 < 2:
+        return None
+    return (ix1, iy1, ix2 - ix1, iy2 - iy1)
+
+
+def crop_face(frame, face, padding: float = FACE_CROP_PADDING,
+              aspect: float = FACE_CROP_ASPECT):
+    """Recorte 4:5 do rosto com padding, nunca cortando o rosto."""
+    box = face_crop_box(frame.shape, face, padding, aspect)
+    if box is None:
+        return None
+    x, y, w, h = box
+    crop = frame[y:y + h, x:x + w]
+    return crop if crop.size else None
+
+
+def fallback_crop_box(frame_shape, box, padding: float = FALLBACK_CROP_PADDING,
+                      top: float = FALLBACK_TOP, bottom: float = FALLBACK_BOTTOM,
+                      aspect: float = FACE_CROP_ASPECT):
+    """Caixa 4:5 da parte superior da pessoa, usada quando não há rosto."""
+    height, width = frame_shape[:2]
+    try:
+        x, y, w, h = (float(value) for value in box[:4])
+    except (TypeError, ValueError, IndexError):
+        return None
+    if width < 2 or height < 2 or w <= 1 or h <= 1:
+        return None
+    top_y = max(0.0, y - max(0.0, top) * h)
+    bottom_y = min(float(height), y + max(0.0, bottom) * h + max(0.0, top) * h)
+    desired_w = max(w * (1.0 + 2.0 * max(0.0, padding)), 32.0)
+    desired_h = max(bottom_y - top_y, 32.0)
+    cw, ch = _fit_aspect_size(desired_w, desired_h, aspect, width, height)
+    if cw < 1.0 or ch < 1.0:
+        return None
+
+    y1 = top_y
+    if y1 + ch > height:
+        y1 = max(0.0, float(height) - ch)
+    y1 = max(0.0, min(y1, height - ch))
+    x1 = x + w / 2.0 - cw / 2.0
+    x1 = max(0.0, min(x1, width - cw))
+
+    ix1 = max(0, int(math.floor(x1)))
+    iy1 = max(0, int(math.floor(y1)))
+    ix2 = min(width, int(math.ceil(x1 + cw)))
+    iy2 = min(height, int(math.ceil(y1 + ch)))
+    if ix2 - ix1 < 2 or iy2 - iy1 < 2:
+        return None
+    return (ix1, iy1, ix2 - ix1, iy2 - iy1)
+
+
+def fallback_person_crop(frame, box, padding: float = FALLBACK_CROP_PADDING,
+                         top: float = FALLBACK_TOP, bottom: float = FALLBACK_BOTTOM,
+                         aspect: float = FACE_CROP_ASPECT):
+    """Recorte 4:5 da parte superior da pessoa (fallback sem rosto)."""
+    crop_box = fallback_crop_box(
+        frame.shape, box, padding=padding, top=top, bottom=bottom, aspect=aspect
+    )
+    if crop_box is None:
+        return None
+    x, y, w, h = crop_box
+    crop = frame[y:y + h, x:x + w]
     return crop if crop.size else None
 
 

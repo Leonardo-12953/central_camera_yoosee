@@ -168,7 +168,7 @@ continuam normais.
     "prefer_cuda": false,
     "face_model": "face_detection_yunet_2023mar.onnx",
     "face_model_url": "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
-    "face_confidence": 0.65,
+    "face_confidence": 0.5,
     "crop_queue_size": 6,
     "crop_attempts": 8
   },
@@ -204,7 +204,12 @@ continuam normais.
   câmeras; `confidence` padrão é `0.25` e `fps` é a taxa de amostragem (não altera
   o vídeo exibido). `classes` controla o que aparece no player — deixe apenas
   `person` para esconder carros/motos.
-- `face_confidence`: corte do YuNet para aceitar um rosto. `crop_queue_size` é o
+- `face_confidence`: corte do YuNet para aceitar um rosto (padrão `0.5`). A
+  detecção procura rostos na parte superior da caixa da pessoa, sem descartar
+  rostos pequenos, e o recorte é 4:5 com 50% de folga ao redor do rosto (nunca
+  corta o rosto; sem rosto detectado usa a parte superior da pessoa como
+  fallback). O melhor frame de uma janela curta (~1,5s) gera o recorte, o
+  snapshot do evento e o alerta. `crop_queue_size` é o
   máximo de fotos por faixa lateral; `crop_attempts` quantas tentativas por track
   antes de desistir daquele rosto/placa.
 - `detection_enabled`: opcional por câmera (`true`/`false`); quando ausente, usa

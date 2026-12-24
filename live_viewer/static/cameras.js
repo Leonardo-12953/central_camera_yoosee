@@ -531,7 +531,7 @@
         setVal("crop_refresh_seconds", cfg.crop_refresh_seconds ?? 20);
         setVal("crop_queue_size", cfg.crop_queue_size ?? 8);
         setVal("max_width", cfg.max_width ?? 960);
-        setVal("face_confidence", cfg.face_confidence ?? 0.65);
+        setVal("face_confidence", cfg.face_confidence ?? 0.5);
         const cropFaces = aiForm.elements["crop_faces"];
         if (cropFaces) cropFaces.checked = cfg.crop_faces !== false;
         const motionGate = aiForm.elements["motion_gate"];
