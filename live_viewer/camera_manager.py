@@ -59,7 +59,7 @@ class DetectionConfig:
         "https://github.com/opencv/opencv_zoo/raw/main/models/"
         "face_detection_yunet/face_detection_yunet_2023mar.onnx"
     )
-    face_confidence: float = 0.65
+    face_confidence: float = 0.5
     crop_queue_size: int = 8
     crop_attempts: int = 8
     # Intervalo mínimo para recapturar o mesmo rosto (segundos). Mantém a fila
@@ -306,7 +306,7 @@ def _detection_config(raw) -> DetectionConfig:
         face_model=str(value.get("face_model") or DetectionConfig.face_model),
         face_model_url=str(value.get("face_model_url") or DetectionConfig.face_model_url),
         face_confidence=_as_float(
-            value.get("face_confidence"), 0.65, "detection.face_confidence", 0.05, 0.99
+            value.get("face_confidence"), 0.5, "detection.face_confidence", 0.05, 0.99
         ),
         crop_queue_size=_positive_int(
             value.get("crop_queue_size"), 8, "detection.crop_queue_size"

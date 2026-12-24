@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -27,7 +28,17 @@ from pathlib import Path
 
 from camera_manager import DetectionConfig, NotificationConfig, CameraSpec
 from vision.coco import label as class_label
-from vision.crops import FaceCropper, crop_with_padding, resize_keep_aspect
+from vision.crops import (
+    FACE_CROP_ASPECT,
+    FACE_CROP_PADDING,
+    FALLBACK_BOTTOM,
+    FALLBACK_CROP_PADDING,
+    FALLBACK_TOP,
+    FaceCropper,
+    crop_face,
+    fallback_person_crop,
+    resize_keep_aspect,
+)
 from vision.notifier import Notifier
 from vision.yolov9_onnx import YOLOv9Detector
 
@@ -46,6 +57,12 @@ _MOTION_PIXEL_DELTA = 18
 _MOTION_MIN_CHANGED = 40
 _MOTION_WARMUP_FRAMES = 3
 _MOTION_FORCE_SECONDS = 3.0
+
+# Janela curta de coleta por pessoa: guarda o melhor frame (rosto encontrado,
+# confiança/tamanho/nitidez) para o snapshot do evento, o alerta e o recorte.
+_CAPTURE_WINDOW_SECONDS = 1.5
+_MAX_PENDING_CAPTURES = 24
+_CROP_SIZE = (320, 400)
 
 
 def _cv_thread_limit() -> int:
@@ -147,6 +164,26 @@ class CameraDetectionState:
             "events": self.events,
             "updated_at": _iso(self.updated_at),
         }
+
+
+@dataclass
+class _FrameCandidate:
+    frame: object
+    item: dict
+    detections: list[dict]
+    face: tuple | None
+    timestamp: float
+    score: tuple[int, float]
+
+
+@dataclass
+class _PendingCapture:
+    track_id: int
+    started: float
+    deadline: float
+    event_wanted: bool = False
+    crop_wanted: bool = False
+    best: _FrameCandidate | None = None
 
 
 def _iso(timestamp: float | None) -> str | None:
@@ -327,6 +364,8 @@ class DetectionManager:
         self._crop_lock = threading.RLock()
         self._face_cropper: FaceCropper | None = None
         self._face_cropper_error = ""
+        self._pending_lock = threading.RLock()
+        self._pending: dict[str, dict[int, _PendingCapture]] = defaultdict(dict)
         self._prune_thread: threading.Thread | None = None
         # Um event por câmera permite remover apenas uma sem parar as demais.
         self._camera_stop: dict[str, threading.Event] = {
@@ -447,6 +486,7 @@ class DetectionManager:
             self._face_last_capture.pop(camera_id, None)
             self._face_attempts.pop(camera_id, None)
             self._face_last_attempt.pop(camera_id, None)
+        self._drop_pending(camera_id)
         with self._state_lock:
             state = self._states.get(camera_id)
             if state is not None:
@@ -490,6 +530,7 @@ class DetectionManager:
             self._face_last_capture.pop(camera_id, None)
             self._face_attempts.pop(camera_id, None)
             self._face_last_attempt.pop(camera_id, None)
+        self._drop_pending(camera_id)
         shutil.rmtree(self.events_dir / camera_id, ignore_errors=True)
         if known:
             self.logger.info("[visão] câmera %s removida da detecção", camera_id)
@@ -609,6 +650,7 @@ class DetectionManager:
         if self._prune_thread is not None and self._prune_thread.is_alive():
             self._prune_thread.join(timeout=6)
         self._notifier.stop()
+        self._drop_pending()
         self.logger.info("[visão] workers encerrados")
 
     # ------------------------------------------------------------ retenção
@@ -732,6 +774,16 @@ class DetectionManager:
         # e na API; não basta parar de capturar fotos novas.
         if getattr(old, "crop_faces", True) and not getattr(config, "crop_faces", True):
             self._clear_faces()
+            self._cancel_pending_crops()
+            attempts_map = getattr(self, "_face_attempts", None)
+            if attempts_map is not None:
+                attempts_map.clear()
+            last_attempt_map = getattr(self, "_face_last_attempt", None)
+            if last_attempt_map is not None:
+                last_attempt_map.clear()
+            last_capture_map = getattr(self, "_face_last_capture", None)
+            if last_capture_map is not None:
+                last_capture_map.clear()
         # Recria filas se o tamanho mudou (preserva os itens mais recentes).
         if int(config.crop_queue_size) != int(old.crop_queue_size):
             new_size = max(1, int(config.crop_queue_size))
@@ -1032,58 +1084,280 @@ class DetectionManager:
                     best = face
         return best
 
+    def _pending_captures(self, cam_id: str) -> dict[int, _PendingCapture]:
+        lock = getattr(self, "_pending_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._pending_lock = lock
+        with lock:
+            pending = getattr(self, "_pending", None)
+            if pending is None:
+                pending = defaultdict(dict)
+                self._pending = pending
+            return pending.setdefault(cam_id, {})
+
+    def _drop_pending(self, cam_id: str | None = None) -> None:
+        lock = getattr(self, "_pending_lock", None)
+        pending = getattr(self, "_pending", None)
+        if pending is None:
+            return
+        if lock is None:
+            if cam_id is None:
+                pending.clear()
+            else:
+                pending.pop(cam_id, None)
+            return
+        with lock:
+            if cam_id is None:
+                pending.clear()
+            else:
+                pending.pop(cam_id, None)
+
+    def _cancel_pending_crops(self) -> None:
+        lock = getattr(self, "_pending_lock", None)
+        pending = getattr(self, "_pending", None)
+        if not pending:
+            return
+        if lock is None:
+            for entries in pending.values():
+                for capture in entries.values():
+                    capture.crop_wanted = False
+            return
+        with lock:
+            for entries in pending.values():
+                for capture in entries.values():
+                    capture.crop_wanted = False
+
+    @staticmethod
+    def _box_sharpness(frame, box) -> float:
+        """Variância do Laplacian (nitidez) em uma região do frame."""
+        try:
+            import cv2
+
+            x, y, w, h = (float(value) for value in box[:4])
+            height, width = frame.shape[:2]
+        except Exception:  # noqa: BLE001 - nitidez é só critério de desempate
+            return 0.0
+        x1 = max(0, int(math.floor(x)))
+        y1 = max(0, int(math.floor(y)))
+        x2 = min(width, int(math.ceil(x + w)))
+        y2 = min(height, int(math.ceil(y + h)))
+        if x2 - x1 < 2 or y2 - y1 < 2:
+            return 0.0
+        try:
+            gray = cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+            return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        except Exception:  # noqa: BLE001
+            return 0.0
+
+    @classmethod
+    def _candidate_quality(cls, frame, item: dict,
+                           face=None) -> tuple[int, float]:
+        """Prioriza rosto encontrado; depois tamanho, confiança e nitidez."""
+        if face is not None:
+            sharp = cls._box_sharpness(frame, face[:4])
+            sharp_factor = 0.2 + min(
+                1.0, math.log1p(max(0.0, sharp)) / math.log1p(2000.0)
+            )
+            side = max(0.0, min(float(face[2]), float(face[3])))
+            confidence = max(0.05, min(1.0, float(face[4])))
+            return (1, side * confidence * sharp_factor)
+        try:
+            x, y, w, h = (float(item.get(key, 0.0))
+                          for key in ("x", "y", "w", "h"))
+        except (TypeError, ValueError):
+            return (0, 0.0)
+        sharp = cls._box_sharpness(frame, (x, y, w, h * 0.65))
+        sharp_factor = 0.2 + min(
+            1.0, math.log1p(max(0.0, sharp)) / math.log1p(2000.0)
+        )
+        try:
+            confidence = float(item.get("confidence", 1.0))
+        except (TypeError, ValueError):
+            confidence = 1.0
+        confidence = max(0.05, min(1.0, confidence))
+        size = math.sqrt(max(1.0, w * h))
+        return (0, size * confidence * sharp_factor)
+
+    def _evaluate_candidate(self, frame, item: dict, cropper):
+        box = (item["x"], item["y"], item["w"], item["h"])
+        face = None
+        if cropper is not None:
+            try:
+                face = cropper.detect_in_box(frame, box)
+            except Exception as exc:  # noqa: BLE001 - rosto é opcional
+                self.logger.debug("[visão] falha na detecção de rosto: %s", exc)
+                face = None
+        return self._candidate_quality(frame, item, face), face
+
+    def _consider_frame(self, pending: _PendingCapture, frame, item: dict,
+                        people: list[dict], cropper, now: float) -> None:
+        score, face = self._evaluate_candidate(frame, item, cropper)
+        if pending.best is not None and score <= pending.best.score:
+            return
+        pending.best = _FrameCandidate(
+            frame=frame.copy(),
+            item=dict(item),
+            detections=[dict(person) for person in people],
+            face=face,
+            timestamp=now,
+            score=score,
+        )
+
+    @staticmethod
+    def _build_crop(frame, item: dict, face):
+        box = (item["x"], item["y"], item["w"], item["h"])
+        if face is not None:
+            crop = crop_face(frame, face, FACE_CROP_PADDING, FACE_CROP_ASPECT)
+        else:
+            crop = fallback_person_crop(
+                frame, box,
+                padding=FALLBACK_CROP_PADDING,
+                top=FALLBACK_TOP,
+                bottom=FALLBACK_BOTTOM,
+                aspect=FACE_CROP_ASPECT,
+            )
+        if crop is None:
+            return None
+        return resize_keep_aspect(crop, _CROP_SIZE)
+
+    def _commit_capture(self, spec: CameraSpec, pending: _PendingCapture,
+                        now: float, stop: threading.Event | None = None) -> None:
+        if stop is not None and self._stopped(stop):
+            return
+        best = pending.best
+        if best is None:
+            return
+        cam_id = spec.id
+        if pending.crop_wanted and bool(getattr(self.config, "crop_faces", True)):
+            if stop is not None and self._stopped(stop):
+                return
+            crop = self._build_crop(best.frame, best.item, best.face)
+            if crop is not None and self._push_crop(
+                cam_id, crop, pending.track_id, now
+            ):
+                self._face_last_capture[cam_id][pending.track_id] = now
+                self._face_attempts[cam_id].pop(pending.track_id, None)
+                self._face_last_attempt[cam_id].pop(pending.track_id, None)
+        if pending.event_wanted and bool(getattr(self.config, "snapshot", True)):
+            if stop is not None and self._stopped(stop):
+                return
+            self._save_event(
+                spec, best.frame, dict(best.item),
+                [dict(item) for item in best.detections],
+                now, stop,
+            )
+
     def _capture_crops(self, spec: CameraSpec, frame, people: list[dict],
                        now: float, stop: threading.Event | None = None) -> None:
-        """Captura rostos para a fila lateral sem mexer no overlay do player."""
+        """Coleta ~1,5s por track e usa o melhor frame para crop e evento.
+
+        O mesmo melhor frame (rosto encontrado, confiança, tamanho e nitidez)
+        gera o recorte 4:5 e, para track novo dentro do cooldown, o snapshot
+        anotado do evento e o alerta (Telegram envia essa foto anotada).
+        """
         cam_id = spec.id
-        max_attempts = max(1, int(self.config.crop_attempts))
-        refresh_seconds = max(5, int(getattr(self.config, "crop_refresh_seconds", 20)))
-
-        if not bool(getattr(self.config, "crop_faces", True)):
+        if stop is not None and self._stopped(stop):
             return
-        if not people:
-            return
-
+        config = self.config
+        crop_enabled = bool(getattr(config, "crop_faces", True))
+        snapshot_enabled = bool(getattr(config, "snapshot", True))
+        max_attempts = max(1, int(getattr(config, "crop_attempts", 8)))
+        refresh_seconds = max(5, int(getattr(config, "crop_refresh_seconds", 20)))
+        attempt_interval = 1.0
         with self._crop_lock:
-            cropper = self._face_cropper
-        if cropper is None:
-            return
+            cropper = getattr(self, "_face_cropper", None)
 
+        for attr, factory in (
+            ("_face_attempts", lambda: defaultdict(dict)),
+            ("_face_last_capture", lambda: defaultdict(dict)),
+            ("_face_last_attempt", lambda: defaultdict(dict)),
+            ("_seen_tracks", lambda: defaultdict(set)),
+            ("_last_event", lambda: defaultdict(float)),
+        ):
+            if getattr(self, attr, None) is None:
+                setattr(self, attr, factory())
         attempts = self._face_attempts[cam_id]
         last_capture = self._face_last_capture[cam_id]
         last_attempt = self._face_last_attempt[cam_id]
-        # Tenta no máximo 1x por segundo por track: com a análise a 2 fps o
-        # limite de tentativas se esgotava em poucos segundos, antes de a
-        # pessoa olhar para a câmera.
-        attempt_interval = 1.0
-        for item in people:
+
+        pending_map = self._pending_captures(cam_id)
+        by_track: dict[int, dict] = {}
+        ordered: list[tuple[int, dict]] = []
+        for item in people or []:
+            try:
+                track_id = int(item["track_id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if track_id not in by_track:
+                by_track[track_id] = item
+                ordered.append((track_id, item))
+
+        # Atualiza candidatos dos tracks que continuam na cena.
+        for track_id, pending in list(pending_map.items()):
+            item = by_track.get(track_id)
+            if item is not None and now <= pending.deadline + 1e-6:
+                self._consider_frame(pending, frame, item, people, cropper, now)
+
+        # Fecha janelas vencidas (mesmo se a pessoa sumiu no meio).
+        for track_id, pending in list(pending_map.items()):
+            if now >= pending.deadline:
+                pending_map.pop(track_id, None)
+                self._commit_capture(spec, pending, now, stop)
+                if stop is not None and self._stopped(stop):
+                    return
+
+        event_tid = None
+        if snapshot_enabled:
+            try:
+                cooldown = float(getattr(config, "event_cooldown_seconds", 60))
+            except (TypeError, ValueError):
+                cooldown = 60.0
+            if now - float(self._last_event.get(cam_id, 0.0)) >= cooldown:
+                seen = self._seen_tracks[cam_id]
+                for track_id, _item in ordered:
+                    if track_id in seen or track_id in pending_map:
+                        continue
+                    event_tid = track_id
+                    break
+
+        for track_id, item in ordered:
             if stop is not None and self._stopped(stop):
+                return
+            if track_id in pending_map:
+                continue
+            if len(pending_map) >= _MAX_PENDING_CAPTURES:
                 break
-            track_id = int(item["track_id"])
-            last = float(last_capture.get(track_id, 0.0))
-            if now - last < refresh_seconds:
+            crop_due = False
+            if crop_enabled:
+                last = float(last_capture.get(track_id, 0.0))
+                if now - last >= refresh_seconds:
+                    if not (attempts.get(track_id, 0) >= max_attempts and last <= 0):
+                        if now - float(last_attempt.get(track_id, 0.0)) >= attempt_interval:
+                            crop_due = True
+            is_event = track_id == event_tid
+            if not crop_due and not is_event:
                 continue
-            if attempts.get(track_id, 0) >= max_attempts and last <= 0:
-                continue
-            if now - float(last_attempt.get(track_id, 0.0)) < attempt_interval:
-                continue
-            last_attempt[track_id] = now
-            attempts[track_id] = attempts.get(track_id, 0) + 1
-            box = (item["x"], item["y"], item["w"], item["h"])
-            # Procura o rosto dentro da pessoa (recortando/ampliando a caixa),
-            # que é bem mais preciso que procurar no frame inteiro.
-            face = cropper.detect_in_box(frame, box)
-            if face is None:
-                continue
-            # Menos margem: o rosto ocupa mais espaço na miniatura da faixa.
-            crop = crop_with_padding(frame, face, 0.30, 0.40)
-            crop = resize_keep_aspect(crop, (320, 400))
-            if crop is None:
-                continue
-            if self._push_crop(cam_id, crop, track_id, now):
-                last_capture[track_id] = now
-                attempts.pop(track_id, None)
-                last_attempt.pop(track_id, None)
+            pending = _PendingCapture(
+                track_id=track_id,
+                started=now,
+                deadline=now + _CAPTURE_WINDOW_SECONDS,
+                event_wanted=is_event,
+                crop_wanted=crop_due,
+            )
+            if crop_due:
+                last_attempt[track_id] = now
+                attempts[track_id] = attempts.get(track_id, 0) + 1
+            if is_event:
+                seen = self._seen_tracks[cam_id]
+                seen.add(track_id)
+                if len(seen) > 1000:
+                    seen.clear()
+                    seen.add(track_id)
+                self._last_event[cam_id] = now
+                event_tid = None
+            self._consider_frame(pending, frame, item, people, cropper, now)
+            pending_map[track_id] = pending
 
         # Limpa IDs antigos para não crescer sem limite.
         stale_before = now - max(refresh_seconds * 10, 300)
@@ -1128,26 +1402,7 @@ class DetectionManager:
             status="running", message="Analisando frames",
         )
         self._capture_crops(spec, frame, people, now, stop)
-        found_people = bool(people)
-
-        if not self.config.snapshot or self._stopped(stop):
-            return found_people
-        if now - self._last_event[cam_id] < self.config.event_cooldown_seconds:
-            return found_people
-        seen = self._seen_tracks[cam_id]
-        fresh = [item for item in public if item["track_id"] not in seen]
-        if not fresh:
-            return found_people
-        # Dedup por track_id, como no ClearCam: a mesma pessoa não gera
-        # centenas de eventos enquanto permanece na imagem.
-        for item in fresh:
-            seen.add(item["track_id"])
-        if len(seen) > 1000:
-            seen.clear()
-        event = fresh[0]
-        self._last_event[cam_id] = now
-        self._save_event(spec, frame, event, public, now, stop)
-        return found_people
+        return bool(people)
 
     def _save_event(self, spec: CameraSpec, frame, event: dict,
                     detections: list[dict], now: float,

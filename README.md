@@ -127,7 +127,7 @@ desenhadas em um `<canvas>` sobre o player, sem recodificar o vídeo.
   `iou`, `fps` (amostragem, padrão `2`), `max_width`, `classes` (deixe `person`),
   `max_age`, `min_track_len`, `event_cooldown_seconds`, `event_retention_days`
   (padrão `7`; use `0` para nunca apagar), `snapshot`, `prefer_cuda`,
-  `face_model`, `face_model_url`, `face_confidence`, `crop_queue_size`,
+  `face_model`, `face_model_url`, `face_confidence` (padrão `0.5`), `crop_queue_size`,
   `crop_attempts`, `crop_refresh_seconds`, `crop_faces` e `motion_gate`.
 - Para economizar CPU, o OpenCV é limitado a 4 threads e a inferência é pulada
   quando a cena está parada e sem pessoas. Qualquer movimento religa na hora;
